@@ -80,6 +80,7 @@ async def test_wrong_item_placement_records_wrong_item_placed_not_removed(db_ses
     wrong_placed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_PLACED.value).first()
     wrong_removed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_REMOVED.value).first()
     assert wrong_placed is not None
+    assert "Wrong item added to cart using 'Product One'" in wrong_placed.message
     assert wrong_removed is None
 
 

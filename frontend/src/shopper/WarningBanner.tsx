@@ -29,7 +29,7 @@ export const WarningBanner: React.FC<Props> = ({
         const isCartNotEmpty = w.type === 'CART_NOT_EMPTY_AT_START';
         const isMotionUnstable = w.type === 'MOTION_UNSTABLE';
         const isUnscanned = w.type === 'UNSCANNED_ADD' || w.type === 'UNSCANNED_ITEM';
-        const isMismatch = w.type === 'WRONG_ITEM_REMOVED' || w.type === 'MISMATCH_ITEM';
+        const isMismatch = w.type === 'WRONG_ITEM_REMOVED' || w.type === 'WRONG_ITEM_PLACED' || w.type === 'MISMATCH_ITEM';
         const isNeedsStaffCheck = w.type === 'NEEDS_STAFF_CHECK' || w.type === 'FACE_IN_PACKAGING_WITHHELD';
 
         return (
@@ -97,7 +97,7 @@ export const WarningBanner: React.FC<Props> = ({
                     : isRemoval
                     ? 'Item Removed from Cart'
                     : isMismatch
-                    ? 'Wrong Item Detected'
+                    ? 'Wrong Item Added to Cart'
                     : isUnscanned
                     ? 'Unscanned Item Detected'
                     : 'Item Check Needed'}

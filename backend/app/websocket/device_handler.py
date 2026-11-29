@@ -654,6 +654,11 @@ def _run_sync_judgement(
                     })
 
                 elif outcome == DecisionOutcome.WRONG_ITEM:
+                    mismatch_msg = (
+                        f"Wrong item added to cart using '{pending_item.product.name}' barcode"
+                        + (f" (detected '{runner_up_name}')." if runner_up_name else ".")
+                        + " Remove it or scan the correct item."
+                    )
                     pending_item.status = "WARNING"
                     pending_item.warning_reason = "MISMATCH"
                     pending_item.confidence_score = scanned_score
@@ -664,7 +669,7 @@ def _run_sync_judgement(
                         session_id=active_session.id,
                         cart_id=cart_id,
                         violation_type=ViolationType.WRONG_ITEM_PLACED,
-                        message=reason_text,
+                        message=mismatch_msg,
                         evidence_path=evidence_url,
                         item_id=pending_item.id
                     )
@@ -680,7 +685,7 @@ def _run_sync_judgement(
                                 "alert_type": "WRONG_ITEM_PLACED",
                                 "violation_type": "WRONG_ITEM_PLACED",
                                 "severity": "HIGH",
-                                "message": reason_text,
+                                "message": mismatch_msg,
                                 "evidence_snapshot_url": evidence_url,
                                 "item_id": pending_item.id,
                                 "product_name": pending_item.product.name,
@@ -697,7 +702,7 @@ def _run_sync_judgement(
                             "status": "WARNING",
                             "reason": "MISMATCH",
                             "detected_as": runner_up_name,
-                            "message": reason_text
+                            "message": mismatch_msg
                         }
                     })
                     websocket_messages.append({
