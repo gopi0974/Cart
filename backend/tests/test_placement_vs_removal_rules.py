@@ -80,7 +80,7 @@ async def test_wrong_item_placement_records_wrong_item_placed_not_removed(db_ses
     wrong_placed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_PLACED.value).first()
     wrong_removed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_REMOVED.value).first()
     assert wrong_placed is not None
-    assert "Wrong item added to cart using 'Product One'" in wrong_placed.message
+    assert "Wrong item added from using 'Product One'" in wrong_placed.message
     assert wrong_removed is None
 
 
@@ -335,3 +335,63 @@ async def test_two_identical_verified_items_auto_clear_remove_alert_and_allow_ch
     assert open_rem_alert.status == "RESOLVED"
     ok, msg, reason = CartStateMachine.validate_can_checkout(sess, db_session, detected_objects_count=2)
     assert ok is True, msg
+
+
+def test_wrong_item_triggers_at_low_threshold_when_margin_met():
+    """R3: A mismatched runner-up >= th_low (e.g. 0.74) with >= min_margin must trigger WRONG_ITEM, not REVIEW."""
+    from app.services.cart_state_machine import CartStateMachine, DecisionOutcome
+
+    outcome, reason, _ = CartStateMachine.evaluate_placement(
+        scanned_product_score=0.40,
+        runner_up_score=0.74,
+        runner_up_product_name="Bottle",
+    )
+    assert outcome == DecisionOutcome.WRONG_ITEM
+    assert "Wrong item" in reason
+
+
+@pytest.mark.anyio
+async def test_extra_unscanned_object_while_pending_item_exists_raises_unscanned_add(db_session):
+    """R4/R6: Scanning 1 item and placing 2 objects must flag UNSCANNED_ADD for the extra unscanned object."""
+    sess = CartSession(id=str(uuid.uuid4()), cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=True)
+    db_session.add(sess)
+    item = CartItem(id="itm-extra-1", session_id=sess.id, product_id="prod-1", quantity=1, unit_price=20.0, status="PENDING")
+    db_session.add(item)
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracker.stable_start_time = time.time() - 2.0
+    tracker.stable_frame_count = 4
+
+    mock_ws = AsyncMock()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    with (
+        patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[(20, 20, 90, 90), (140, 20, 210, 90)]),
+        patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=[0.5] * 512),
+        patch(
+            "app.ai.vector_store.VectorStoreMatcher.find_nearest_product",
+            side_effect=[
+                [{"barcode": "111111", "product_name": "Product One", "similarity": 0.92}],
+                [{"barcode": "222222", "product_name": "Product Two", "similarity": 0.88}],
+            ],
+        ),
+        patch("app.ai.object_detector.object_detector.save_evidence_snapshot", return_value="evidence/extra.jpg"),
+    ):
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=frame,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+
+    db_session.refresh(item)
+    assert item.status == "VERIFIED"
+    unscanned = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.UNSCANNED_ADD.value).first()
+    assert unscanned is not None
+    assert "Product Two" in unscanned.message

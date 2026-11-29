@@ -733,7 +733,7 @@ export const ActiveCartView: React.FC<Props> = ({ session: initialSession, onDis
                           <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
                           <span>
                             {item.warning_reason === 'MISMATCH' || item.status === 'WARNING_MISMATCH'
-                              ? `Wrong item added to cart using '${item.product_name}' • Remove it or scan the correct item`
+                              ? `Wrong item added from using '${item.product_name}' • Remove it or scan the correct item`
                               : item.warning_reason === 'REPOSITION'
                               ? 'Please reposition item or show label'
                               : item.warning_reason === 'FACE_WITHHELD' || item.warning_reason === 'FACE_IN_PACKAGING' || item.warning_reason === 'LOW_CONFIDENCE'

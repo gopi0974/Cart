@@ -464,11 +464,11 @@ class CartStateMachine:
             )
 
         # 2. WRONG_ITEM: runner-up clearly dominates scanned item
-        if runner_up_score >= th_high and (runner_up_score - scanned_product_score) >= margin_req:
+        if runner_up_score >= th_low and (runner_up_score - scanned_product_score) >= margin_req:
             other_name = runner_up_product_name or "different product"
             return (
                 DecisionOutcome.WRONG_ITEM,
-                f"Wrong item: camera detected '{other_name}' ({runner_up_score:.3f}) instead of scanned product",
+                f"Wrong item added from using scanned product: camera detected '{other_name}' ({runner_up_score:.3f})",
                 margin,
             )
 

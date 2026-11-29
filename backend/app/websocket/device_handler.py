@@ -655,7 +655,7 @@ def _run_sync_judgement(
 
                 elif outcome == DecisionOutcome.WRONG_ITEM:
                     mismatch_msg = (
-                        f"Wrong item added to cart using '{pending_item.product.name}' barcode"
+                        f"Wrong item added from using '{pending_item.product.name}'"
                         + (f" (detected '{runner_up_name}')." if runner_up_name else ".")
                         + " Remove it or scan the correct item."
                     )
@@ -773,6 +773,57 @@ def _run_sync_judgement(
                     "evidence_url": evidence_url,
                     "sent_to_shopper": True,
                 }
+
+                # If extra unmatched objects were also placed alongside the single scanned item, flag UNSCANNED_ADD
+                if len(full_match.unmatched_objects) > 1:
+                    extra_region = full_match.unmatched_objects[1]
+                    eb = extra_region.bounding_box
+                    extra_box = (
+                        int(eb.x * w_frame),
+                        int(eb.y * h_frame),
+                        int((eb.x + eb.width) * w_frame),
+                        int((eb.y + eb.height) * h_frame),
+                    )
+                    extra_ev = object_detector.save_evidence_snapshot(
+                        image_bgr=img_bgr,
+                        box=extra_box,
+                        status="UNSCANNED_ADD",
+                    )
+                    nearest_extra = VectorStoreMatcher.find_nearest_product(db, extra_region.embedding, top_k=1)
+                    extra_name = nearest_extra[0]["product_name"] if nearest_extra else "Unscanned item"
+                    u_extra = CartStateMachine.record_violation(
+                        db=db,
+                        session_id=active_session.id,
+                        cart_id=cart_id,
+                        violation_type=ViolationType.UNSCANNED_ADD,
+                        message=f"Unscanned item placed in cart: {extra_name}",
+                        evidence_path=extra_ev,
+                    )
+                    if u_extra:
+                        broadcasts.append({
+                            "channel": "admin",
+                            "event": "NEW_INCIDENT_ALERT",
+                            "data": {
+                                "id": u_extra.id,
+                                "cart_id": cart_id,
+                                "cart_number": cart_number,
+                                "session_id": active_session.id,
+                                "alert_type": "UNSCANNED_ITEM",
+                                "violation_type": "UNSCANNED_ADD",
+                                "severity": "HIGH",
+                                "message": f"Unscanned item placed in cart: {extra_name}",
+                                "evidence_snapshot_url": extra_ev,
+                                "created_at": u_extra.created_at.isoformat(),
+                            },
+                        })
+                    broadcasts.append({
+                        "channel": "cart",
+                        "event": "UNSCANNED_ITEM_DETECTED",
+                        "data": {
+                            "message": "We noticed an item that wasn't scanned. Please scan its barcode.",
+                            "detected_name": extra_name,
+                        },
+                    })
 
             else:
                 # No pending item: grace check
