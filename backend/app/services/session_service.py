@@ -271,7 +271,7 @@ class SessionService:
                 has_unverified = True
                 reason = getattr(itm, "warning_reason", None) or ("MISMATCH" if itm.status == "WARNING_MISMATCH" else "UNSCANNED" if itm.status == "WARNING_UNSCANNED" else "WARNING")
                 if reason == "MISMATCH":
-                    w_msg = f"Wrong item added from using '{itm.product.name}'. Remove it or scan the correct item."
+                    w_msg = f"Placed wrong item, add correct for scan ('{itm.product.name}')."
                 elif reason == "REPOSITION":
                     w_msg = f"Please reposition '{itm.product.name}' or show its label."
                 elif reason == "FACE_DETECTED":

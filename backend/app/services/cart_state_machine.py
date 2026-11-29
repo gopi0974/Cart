@@ -463,12 +463,16 @@ class CartStateMachine:
                 margin,
             )
 
-        # 2. WRONG_ITEM: runner-up clearly dominates scanned item
-        if runner_up_score >= th_low and (runner_up_score - scanned_product_score) >= margin_req:
+        # 2. WRONG_ITEM: runner-up dominates scanned item or scanned item score is clearly too low (< 0.45)
+        if (
+            (runner_up_score >= th_low and (runner_up_score - scanned_product_score) >= margin_req)
+            or (scanned_product_score < th_low and (runner_up_score - scanned_product_score) >= margin_req)
+            or (scanned_product_score < 0.45)
+        ):
             other_name = runner_up_product_name or "different product"
             return (
                 DecisionOutcome.WRONG_ITEM,
-                f"Wrong item added from using scanned product: camera detected '{other_name}' ({runner_up_score:.3f})",
+                f"Wrong item: placed wrong item, add correct for scan (detected '{other_name}' {runner_up_score:.3f})",
                 margin,
             )
 

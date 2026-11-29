@@ -253,7 +253,7 @@ def _run_sync_judgement(
             CartItem.session_id == active_session.id,
             or_(
                 CartItem.status == "PENDING",
-                and_(CartItem.status == "WARNING", CartItem.warning_reason == "REPOSITION"),
+                and_(CartItem.status == "WARNING", CartItem.warning_reason.in_(["REPOSITION", "MISMATCH"])),
             ),
             CartItem.staff_approved.is_(False)
         ).order_by(CartItem.scanned_at.desc()).first()
@@ -655,9 +655,9 @@ def _run_sync_judgement(
 
                 elif outcome == DecisionOutcome.WRONG_ITEM:
                     mismatch_msg = (
-                        f"Wrong item added from using '{pending_item.product.name}'"
-                        + (f" (detected '{runner_up_name}')." if runner_up_name else ".")
-                        + " Remove it or scan the correct item."
+                        f"Placed wrong item, add correct for scan ('{pending_item.product.name}'"
+                        + (f", detected '{runner_up_name}'" if runner_up_name else "")
+                        + ")."
                     )
                     pending_item.status = "WARNING"
                     pending_item.warning_reason = "MISMATCH"
@@ -1299,7 +1299,7 @@ async def process_camera_frame(
             CartItem.session_id == active_session.id,
             or_(
                 CartItem.status == "PENDING",
-                and_(CartItem.status == "WARNING", CartItem.warning_reason == "REPOSITION"),
+                and_(CartItem.status == "WARNING", CartItem.warning_reason.in_(["REPOSITION", "MISMATCH"])),
             ),
             CartItem.staff_approved.is_(False)
         ).order_by(CartItem.scanned_at.desc()).first()

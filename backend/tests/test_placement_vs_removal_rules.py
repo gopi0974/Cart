@@ -80,7 +80,7 @@ async def test_wrong_item_placement_records_wrong_item_placed_not_removed(db_ses
     wrong_placed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_PLACED.value).first()
     wrong_removed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_REMOVED.value).first()
     assert wrong_placed is not None
-    assert "Wrong item added from using 'Product One'" in wrong_placed.message
+    assert "Placed wrong item, add correct for scan ('Product One'" in wrong_placed.message
     assert wrong_removed is None
 
 
@@ -395,3 +395,55 @@ async def test_extra_unscanned_object_while_pending_item_exists_raises_unscanned
     unscanned = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.UNSCANNED_ADD.value).first()
     assert unscanned is not None
     assert "Product Two" in unscanned.message
+
+
+@pytest.mark.anyio
+async def test_wrong_item_low_score_unrelated_object_does_not_become_unscanned_or_staff_check(db_session):
+    """Placing an unrelated/low-score wrong item after scan must trigger WRONG_ITEM_PLACED (not NEEDS_STAFF_CHECK) and not raise UNSCANNED_ADD on next frame."""
+    sess = CartSession(id=str(uuid.uuid4()), cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=True)
+    db_session.add(sess)
+    item = CartItem(id="itm-wrong-unrel", session_id=sess.id, product_id="prod-1", quantity=1, unit_price=20.0, status="PENDING")
+    db_session.add(item)
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracker.stable_start_time = time.time() - 2.0
+    tracker.stable_frame_count = 4
+    tracker.last_scanned_time = time.time() - 30.0  # past grace period
+
+    mock_ws = AsyncMock()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    with (
+        patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[(20, 20, 120, 120)]),
+        patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=[0.1] * 512),
+        patch(
+            "app.ai.vector_store.VectorStoreMatcher.find_nearest_product",
+            return_value=[{"barcode": "111111", "product_name": "Product One", "similarity": 0.30}],
+        ),
+        patch("app.ai.object_detector.object_detector.save_evidence_snapshot", return_value="evidence/wrong_unrel.jpg"),
+    ):
+        # Frame 1 & Frame 2
+        for _ in range(2):
+            await process_camera_frame(
+                db=db_session,
+                cart_id="cart-rules-1",
+                cart_number="CART-R1",
+                image_data=frame,
+                websocket=mock_ws,
+                hand_present=False,
+                face_present=False,
+                motion=False,
+            )
+
+    db_session.refresh(item)
+    assert item.status == "WARNING"
+    assert item.warning_reason == "MISMATCH"
+    staff_alert = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.alert_type == "NEEDS_STAFF_CHECK").first()
+    unscanned_alert = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.UNSCANNED_ADD.value).first()
+    wrong_alert = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_PLACED.value).first()
+    assert staff_alert is None
+    assert unscanned_alert is None
+    assert wrong_alert is not None
+    assert "Placed wrong item, add correct for scan" in wrong_alert.message
