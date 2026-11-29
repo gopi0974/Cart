@@ -655,9 +655,9 @@ def _run_sync_judgement(
 
                 elif outcome == DecisionOutcome.WRONG_ITEM:
                     mismatch_msg = (
-                        f"Placed wrong item, add correct for scan ('{pending_item.product.name}'"
-                        + (f", detected '{runner_up_name}'" if runner_up_name else "")
-                        + ")."
+                        f"Wrong item placed for '{pending_item.product.name}'"
+                        + (f" (detected '{runner_up_name}')" if runner_up_name else "")
+                        + ". Please remove the item from cart."
                     )
                     pending_item.status = "WARNING"
                     pending_item.warning_reason = "MISMATCH"

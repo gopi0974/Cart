@@ -109,7 +109,10 @@ export const WarningBanner: React.FC<Props> = ({
             </div>
 
             {/* R7: Last-known crop beside current evidence for UNAUTHORIZED_REMOVE */}
-            {isUnauthorizedRemove && (w.last_known_image || w.current_evidence || w.evidence_url) && (
+            {isUnauthorizedRemove &&
+              ((w.last_known_image && !w.last_known_image.startsWith('supabase://')) ||
+                ((w.current_evidence || w.evidence_url) &&
+                  !(w.current_evidence || w.evidence_url || '').startsWith('supabase://'))) && (
               <div className="p-3 rounded-xl bg-white/70 dark:bg-slate-900/70 border border-rose-200 dark:border-rose-900/50 space-y-2">
                 <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                   <span className="flex items-center gap-1.5">
@@ -128,10 +131,15 @@ export const WarningBanner: React.FC<Props> = ({
                       Last-known in cart
                     </span>
                     <div className="h-24 bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden flex items-center justify-center border border-slate-200 dark:border-slate-700">
-                      {w.last_known_image ? (
-                        <img src={w.last_known_image} alt="Last known in cart" className="w-full h-full object-cover" />
+                      {w.last_known_image && !w.last_known_image.startsWith('supabase://') ? (
+                        <img
+                          src={w.last_known_image}
+                          alt="Last known in cart"
+                          className="w-full h-full object-cover"
+                          onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+                        />
                       ) : (
-                        <span className="text-[10px] text-slate-400">Snapshot missing</span>
+                        <span className="text-[10px] text-slate-400">Snapshot unavailable</span>
                       )}
                     </div>
                   </div>
@@ -140,10 +148,15 @@ export const WarningBanner: React.FC<Props> = ({
                       Current camera frame
                     </span>
                     <div className="h-24 bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden flex items-center justify-center border border-slate-200 dark:border-slate-700">
-                      {w.current_evidence || w.evidence_url ? (
-                        <img src={w.current_evidence || w.evidence_url} alt="Current frame" className="w-full h-full object-cover" />
+                      {(w.current_evidence || w.evidence_url) && !(w.current_evidence || w.evidence_url || '').startsWith('supabase://') ? (
+                        <img
+                          src={w.current_evidence || w.evidence_url}
+                          alt="Current frame"
+                          className="w-full h-full object-cover"
+                          onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+                        />
                       ) : (
-                        <span className="text-[10px] text-slate-400">Current frame</span>
+                        <span className="text-[10px] text-slate-400">Snapshot unavailable</span>
                       )}
                     </div>
                   </div>
@@ -230,7 +243,11 @@ export const WarningBanner: React.FC<Props> = ({
                 </div>
               )}
 
-              {isNeedsStaffCheck ? (
+              {isMismatch ? (
+                <div className="flex items-center gap-1.5 text-xs text-red-700 dark:text-red-300 font-semibold px-2 py-1">
+                  <span>Please remove the wrong item from cart</span>
+                </div>
+              ) : isNeedsStaffCheck ? (
                 <div className="flex items-center gap-1.5 text-xs text-amber-800 dark:text-amber-300 font-medium px-2 py-1">
                   <ShieldAlert className="w-3.5 h-3.5 text-amber-600" />
                   <span>Attendant alerted • Please show item to staff</span>

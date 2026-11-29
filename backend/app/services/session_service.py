@@ -271,7 +271,7 @@ class SessionService:
                 has_unverified = True
                 reason = getattr(itm, "warning_reason", None) or ("MISMATCH" if itm.status == "WARNING_MISMATCH" else "UNSCANNED" if itm.status == "WARNING_UNSCANNED" else "WARNING")
                 if reason == "MISMATCH":
-                    w_msg = f"Placed wrong item, add correct for scan ('{itm.product.name}')."
+                    w_msg = f"Wrong item placed for '{itm.product.name}'. Please remove the item from cart."
                 elif reason == "REPOSITION":
                     w_msg = f"Please reposition '{itm.product.name}' or show its label."
                 elif reason == "FACE_DETECTED":
@@ -311,6 +311,16 @@ class SessionService:
                 })
 
         # Check for open removal, violation, or unscanned warnings in alerts
+        from app.services.storage_service import storage_service
+
+        def _resolve_evidence_url(raw_path: Optional[str]) -> Optional[str]:
+            if not raw_path:
+                return None
+            if raw_path.startswith("supabase://"):
+                return storage_service.create_signed_download_url(raw_path, expires_in=300)
+            return raw_path
+
+        item_by_id = {itm.id: itm for itm in items}
         seen_warning_item_ids = {w.get("item_id") for w in active_warnings if w.get("item_id")}
         unresolved_alerts = db.query(Alert).filter(
             Alert.session_id == session.id,
@@ -333,13 +343,23 @@ class SessionService:
             else:
                 act = "RESCAN_OR_CALL_STAFF"
 
+            resolved_ev = _resolve_evidence_url(r_alert.evidence_path or r_alert.evidence_snapshot_url)
+            matched_itm = item_by_id.get(r_alert.item_id) if r_alert.item_id else None
+            resolved_last_known = (
+                _resolve_evidence_url(matched_itm.last_known_crop_path or matched_itm.verification_evidence_url)
+                if matched_itm
+                else None
+            )
+
             active_warnings.append({
                 "type": v_type,
                 "message": r_alert.message,
                 "target_barcode": None,
                 "action_required": act,
                 "item_id": r_alert.item_id,
-                "evidence_url": r_alert.evidence_path or r_alert.evidence_snapshot_url
+                "evidence_url": resolved_ev,
+                "current_evidence": resolved_ev,
+                "last_known_image": resolved_last_known,
             })
 
         if cart and cart.status == "NEEDS_REFERENCE":

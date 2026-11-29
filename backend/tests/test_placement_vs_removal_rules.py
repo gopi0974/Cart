@@ -80,7 +80,8 @@ async def test_wrong_item_placement_records_wrong_item_placed_not_removed(db_ses
     wrong_placed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_PLACED.value).first()
     wrong_removed = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.WRONG_ITEM_REMOVED.value).first()
     assert wrong_placed is not None
-    assert "Placed wrong item, add correct for scan ('Product One'" in wrong_placed.message
+    assert "Wrong item placed for 'Product One'" in wrong_placed.message
+    assert "remove the item from cart" in wrong_placed.message
     assert wrong_removed is None
 
 
@@ -446,4 +447,45 @@ async def test_wrong_item_low_score_unrelated_object_does_not_become_unscanned_o
     assert staff_alert is None
     assert unscanned_alert is None
     assert wrong_alert is not None
-    assert "Placed wrong item, add correct for scan" in wrong_alert.message
+    assert "Wrong item placed for 'Product One'" in wrong_alert.message
+
+
+def test_session_details_signs_supabase_evidence_urls_for_removal_warning(db_session):
+    """active_warnings must sign supabase:// paths instead of returning raw supabase:// URIs to the browser."""
+    from app.services.session_service import SessionService
+
+    sess = CartSession(id=str(uuid.uuid4()), cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=True)
+    db_session.add(sess)
+    item = CartItem(
+        id="itm-ev-1",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="VERIFIED",
+        last_known_crop_path="supabase://smartcart-evidence/evidence/last_known.jpg",
+    )
+    alert = Alert(
+        cart_id="cart-rules-1",
+        session_id=sess.id,
+        item_id="itm-ev-1",
+        alert_type="UNAUTHORIZED_REMOVE",
+        violation_type=ViolationType.UNAUTHORIZED_REMOVE.value,
+        severity="HIGH",
+        message="This item appears to have been removed: Product One",
+        evidence_path="supabase://smartcart-evidence/evidence/curr_frame.jpg",
+        status="OPEN",
+    )
+    db_session.add_all([item, alert])
+    db_session.commit()
+
+    with patch(
+        "app.services.storage_service.storage_service.create_signed_download_url",
+        side_effect=lambda p, expires_in=300: f"https://signed.example.com/{p.split('/')[-1]}",
+    ):
+        details = SessionService.get_session_details(db_session, sess.id)
+
+    warn = details["active_warnings"][0]
+    assert warn["evidence_url"] == "https://signed.example.com/curr_frame.jpg"
+    assert warn["current_evidence"] == "https://signed.example.com/curr_frame.jpg"
+    assert warn["last_known_image"] == "https://signed.example.com/last_known.jpg"
