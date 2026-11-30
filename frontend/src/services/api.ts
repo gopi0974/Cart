@@ -510,6 +510,13 @@ export const api = {
     });
   },
 
+  async captureCartReference(cartId: string): Promise<{ status: string; message: string; reference_image_path: string }> {
+    return request<{ status: string; message: string; reference_image_path: string }>(`/admin/carts/${cartId}/capture-reference`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  },
+
   async updateCart(cartId: string, updates: Partial<{ cart_number: string; status: string; is_enabled: boolean; battery_level: number; camera_status: string }>): Promise<CartFleetItem> {
     return request<CartFleetItem>(`/admin/carts/${cartId}`, {
       method: 'PATCH',

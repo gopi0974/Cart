@@ -191,6 +191,19 @@ export const CartFleetView: React.FC = () => {
     }
   };
 
+  const handleCaptureReference = async (cart: CartFleetItem) => {
+    setActionLoading(`ref-${cart.id}`);
+    try {
+      const res = await api.captureCartReference(cart.id);
+      alert(res.message || `Empty-cart reference captured for ${cart.cart_number}`);
+      await fetchCarts();
+    } catch (err: any) {
+      alert(err.message || 'Failed to capture empty-cart reference');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleRegenerateToken = async (cartId: string) => {
     if (!window.confirm("Regenerating the hardware token will disconnect any active cart device until re-entered. Proceed?")) {
       return;
@@ -517,6 +530,18 @@ export const CartFleetView: React.FC = () => {
                       Seen {new Date(c.last_seen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                     </span>
                   )}
+                </button>
+
+                {/* Capture Empty-Cart Reference Button */}
+                <button
+                  type="button"
+                  onClick={() => handleCaptureReference(c)}
+                  disabled={actionLoading === `ref-${c.id}` || !isOnline}
+                  className="w-full text-center text-xs font-semibold py-1.5 px-3 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 transition-all flex items-center justify-center gap-1.5 active:scale-95 disabled:opacity-40"
+                  title={isOnline ? 'Capture empty-cart reference frame' : 'Camera must be ONLINE to capture reference'}
+                >
+                  <Check className={`w-3.5 h-3.5 ${actionLoading === `ref-${c.id}` ? 'animate-spin' : ''}`} />
+                  <span>{actionLoading === `ref-${c.id}` ? 'Capturing reference...' : 'Capture Reference (Empty)'}</span>
                 </button>
 
                 {/* Verification Trace Button */}
