@@ -21,6 +21,37 @@ export const LiveCartMonitor: React.FC = () => {
   // Evidence snapshot full preview
   const [previewEvidenceUrl, setPreviewEvidenceUrl] = useState<string | null>(null);
 
+  // Real live camera preview frame
+  const [livePreview, setLivePreview] = useState<{
+    has_frame: boolean;
+    frame_data?: string | null;
+    captured_at?: string | null;
+    frames_per_minute?: number;
+    is_reference?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!selectedCart || modalTab !== 'CAMERA') {
+      setLivePreview(null);
+      return;
+    }
+    let mounted = true;
+    const loadFrame = async () => {
+      try {
+        const res = await api.getCartCameraPreview(selectedCart.id);
+        if (mounted) setLivePreview(res);
+      } catch (e) {
+        console.error('Failed to load live camera preview:', e);
+      }
+    };
+    loadFrame();
+    const timer = setInterval(loadFrame, 1500);
+    return () => {
+      mounted = false;
+      clearInterval(timer);
+    };
+  }, [selectedCart, modalTab]);
+
   const fetchCarts = async () => {
     try {
       const data = await api.getAdminCarts();
@@ -466,23 +497,39 @@ export const LiveCartMonitor: React.FC = () => {
               ) : (
                 <div className="space-y-3">
                   <div className="relative aspect-video bg-black rounded-2xl flex items-center justify-center overflow-hidden border border-slate-800">
-                    <img
-                      src="https://images.unsplash.com/photo-1542838132-92c53300491e?w=800&auto=format&fit=crop&q=80"
-                      alt="Cart Feed"
-                      className="w-full h-full object-cover opacity-70"
-                    />
+                    {livePreview?.has_frame && livePreview.frame_data ? (
+                      <img
+                        src={livePreview.frame_data}
+                        alt={`Live feed from ${selectedCart.cart_number}`}
+                        className="w-full h-full object-contain"
+                      />
+                    ) : (
+                      <div className="text-center text-slate-400 space-y-2 p-6">
+                        <Camera className="w-10 h-10 mx-auto opacity-40" />
+                        <div className="text-xs font-semibold text-slate-300">
+                          Waiting for live camera frame from {selectedCart.cart_number}...
+                        </div>
+                      </div>
+                    )}
 
                     {/* ROI Box */}
-                    <div className="absolute inset-8 border-2 border-dashed border-emerald-400 rounded-2xl pointer-events-none flex items-center justify-center">
-                      <span className="bg-black/70 font-mono text-xs text-emerald-300 px-3 py-1.5 rounded-lg border border-emerald-500/40">
-                        Overhead Cart Basket ROI • Visual AI Active
+                    <div className="absolute inset-8 border-2 border-dashed border-emerald-400/60 rounded-2xl pointer-events-none flex items-end justify-center pb-2">
+                      <span className="bg-black/70 font-mono text-[11px] text-emerald-300 px-3 py-1 rounded-lg border border-emerald-500/40">
+                        Overhead Cart Basket ROI • {livePreview?.is_reference ? 'Empty Reference' : 'Live Device Stream'}
                       </span>
                     </div>
                   </div>
 
                   <div className="p-3 bg-slate-50 dark:bg-slate-900/60 rounded-2xl flex items-center justify-between text-xs text-slate-400 border border-slate-100 dark:border-slate-800">
-                    <div>Resolution: 1920×1080 @ 30fps • Codec: H.264 WebRTC</div>
-                    <div className="font-mono text-emerald-400">Status: {selectedCart.camera_status}</div>
+                    <div>
+                      Stream: {livePreview?.frames_per_minute ?? 0} fpm •{' '}
+                      {livePreview?.captured_at
+                        ? `Updated ${new Date(livePreview.captured_at).toLocaleTimeString()}`
+                        : 'Awaiting frame'}
+                    </div>
+                    <div className={`font-mono ${selectedCart.camera_status === 'ONLINE' ? 'text-emerald-400' : 'text-slate-400'}`}>
+                      Status: {selectedCart.camera_status}
+                    </div>
                   </div>
                 </div>
               )}
