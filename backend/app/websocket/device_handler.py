@@ -1575,13 +1575,18 @@ async def handle_device_websocket(
                         await websocket.send_json({"type": "frame_error", "stage": current_stage, "message": "Frame exceeds 200 KB limit"})
                         continue
                     if active_frame_task and not active_frame_task.done():
+                        import base64
+                        preview_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+                        record_device_frame(cart_id, preview_url)
                         await websocket.send_json({
                             "type": "frame_ack",
                             "status": "BUSY_SKIPPED",
                             "message": "Cart judgement active; frame dropped."
                         })
                         continue
-                    record_device_frame(cart_id)
+                    import base64
+                    preview_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+                    record_device_frame(cart_id, preview_url)
                     current_stage = "binary_frame_processing"
                     active_frame_task = asyncio.create_task(
                         process_camera_frame(
