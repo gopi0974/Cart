@@ -356,6 +356,27 @@ def test_device_binary_jpeg_preview_and_invalid_rejected():
         assert latest is not None
         assert latest["data"].startswith("data:image/jpeg;base64,")
 
+
+def test_device_raw_base64_frame_gets_data_url_prefix():
+    """JSON frames carrying raw base64 (without data:image prefix) are normalized so Admin <img> renders cleanly."""
+    raw_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/"
+    client = TestClient(app)
+    with client.websocket_connect("/ws/device") as ws:
+        ws.send_text(json.dumps({"type": "auth", "token": RAW_DEVICE_TOKEN}))
+        assert json.loads(ws.receive_text())["type"] == "auth_ok"
+
+        ws.send_text(json.dumps({
+            "type": "frame",
+            "data": raw_b64,
+            "face_present": False,
+            "hand_present": False,
+        }))
+        json.loads(ws.receive_text())
+
+        latest = get_latest_frame("cart-003-test-id")
+        assert latest is not None
+        assert latest["data"] == f"data:image/jpeg;base64,{raw_b64}"
+
 def test_device_oversized_frame_rejected():
     """Frame exceeding 200 KB limit must be rejected with frame_error."""
     client = TestClient(app)

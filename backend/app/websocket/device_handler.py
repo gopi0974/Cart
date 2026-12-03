@@ -1981,6 +1981,8 @@ async def handle_device_websocket(
                         face_boxes = payload.get("face_boxes") or []
                         detector_profile = payload.get("profile") or "privacy"
                         frame_data = payload.get("data") or payload.get("image")
+                        if isinstance(frame_data, str) and frame_data and not frame_data.startswith("data:image/"):
+                            frame_data = "data:image/jpeg;base64," + frame_data
 
                         # PRIVACY ENFORCEMENT: If face detected, image is discarded unless mode is mask_and_judge
                         face_mode = getattr(settings, "FACE_ON_PACKAGING_MODE", "withhold").lower()
