@@ -18,8 +18,9 @@ export const SystemDiagnosticsView: React.FC<Props> = ({
   onRefresh,
   onSessionExpired,
 }) => {
-  const [data, setData] = useState<any>(initialHealth || null);
-  const [loading, setLoading] = useState<boolean>(!initialHealth);
+  const cachedHealth = initialHealth || api.peekCache('/admin/system-health');
+  const [data, setData] = useState<any>(cachedHealth || null);
+  const [loading, setLoading] = useState<boolean>(!cachedHealth);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [responseTimeMs, setResponseTimeMs] = useState<number | null>(

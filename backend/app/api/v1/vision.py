@@ -636,6 +636,40 @@ def cancel_scan_job(
     }
 
 
+@router.get("/active-jobs")
+def list_active_scan_jobs(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Batch endpoint returning all currently active (PENDING / PROCESSING) scan jobs
+    grouped by product_id in a single query, eliminating N+1 catalog polling.
+    """
+    jobs = (
+        db.query(ScanJob)
+        .filter(ScanJob.status.in_(["PENDING", "PROCESSING"]))
+        .order_by(ScanJob.created_at.desc())
+        .all()
+    )
+    jobs_by_product = {}
+    for job in jobs:
+        if job.product_id in jobs_by_product:
+            continue
+        jobs_by_product[job.product_id] = {
+            "job_id": job.id,
+            "product_id": job.product_id,
+            "status": job.status,
+            "stage": job.stage,
+            "stage_message": job.stage_message,
+            "done": job.done,
+            "total": job.total,
+            "error": job.error,
+            "created_at": job.created_at.isoformat() if job.created_at else None,
+            "updated_at": job.updated_at.isoformat() if job.updated_at else None,
+        }
+    return {"jobs_by_product": jobs_by_product}
+
+
 @router.get("/products/{product_id}/active-job")
 def get_product_active_job(
     product_id: str,

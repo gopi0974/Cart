@@ -8,6 +8,7 @@ from typing import Optional, Dict, Any
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Response, status, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -99,6 +100,8 @@ app = FastAPI(
     description="Backend API and Real-Time Event Hub for the AI Smart Shopping Cart System",
     lifespan=lifespan
 )
+
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # Robust CORS Configuration: Allow frontend origins and local development
 cors_origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]

@@ -11,7 +11,7 @@ interface Props {
 }
 
 export const ProductCatalogView: React.FC<Props> = ({ onStart360Scan }) => {
-  const [products, setProducts] = useState<Product[]>([]);
+  const [products, setProducts] = useState<Product[]>(() => api.peekCache<Product[]>('/products') || []);
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [isAddOpen, setIsAddOpen] = useState(false);
@@ -56,9 +56,9 @@ export const ProductCatalogView: React.FC<Props> = ({ onStart360Scan }) => {
     tax_rate: 5.0,
   });
 
-  const loadProducts = async () => {
+  const loadProducts = async (force: boolean = false) => {
     try {
-      const data = await api.getProducts(search, category);
+      const data = await api.getProducts(search, category, force);
       setProducts(data);
     } catch (e) {
       console.error('Error fetching products:', e);
@@ -66,40 +66,41 @@ export const ProductCatalogView: React.FC<Props> = ({ onStart360Scan }) => {
   };
 
   useEffect(() => {
-    loadProducts();
+    loadProducts(false);
   }, [search, category]);
 
-  // Periodically check for active background scan jobs across catalog
+  // Periodically check for active background scan jobs across catalog in a single batch call
   useEffect(() => {
     let mounted = true;
     async function checkActiveJobs() {
       if (!products.length) return;
-      const map: Record<string, { jobId: string; status: string; stage_message?: string }> = {};
-      for (const p of products) {
-        try {
-          const res = await api.getProductActiveJob(p.id);
-          if (res.has_active_job && res.job) {
-            map[p.id] = {
-              jobId: res.job.job_id,
-              status: res.job.status,
-              stage_message: res.job.stage_message,
+      try {
+        const res = await api.getActiveScanJobs();
+        const jobsMap = res?.jobs_by_product || {};
+        const map: Record<string, { jobId: string; status: string; stage_message?: string }> = {};
+        for (const [pid, job] of Object.entries(jobsMap)) {
+          if (job) {
+            map[pid] = {
+              jobId: job.job_id,
+              status: job.status,
+              stage_message: job.stage_message,
             };
           }
-        } catch (e) {
-          // ignore
         }
-      }
-      if (mounted) {
-        setActiveJobs(map);
+        if (mounted) {
+          setActiveJobs(map);
+        }
+      } catch (e) {
+        // ignore
       }
     }
     checkActiveJobs();
-    const intv = setInterval(checkActiveJobs, 4000);
+    const intv = setInterval(checkActiveJobs, 5000);
     return () => {
       mounted = false;
       clearInterval(intv);
     };
-  }, [products]);
+  }, [products.length]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();

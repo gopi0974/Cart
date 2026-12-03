@@ -32,14 +32,18 @@ interface Props {
 }
 
 export const VerificationTraceView: React.FC<Props> = ({ cart, onBack }) => {
-  const [allCarts, setAllCarts] = useState<any[]>([]);
-  const [selectedCart, setSelectedCart] = useState<any | null>(cart || null);
+  const cachedCarts = api.peekCache<any[]>('/admin/carts');
+  const initialCart = cart || (cachedCarts && cachedCarts.length > 0 ? cachedCarts[0] : null);
+  const initialTrace = initialCart ? api.peekCache<any>(`/admin/carts/${initialCart.id}/verification-trace?limit=20`) : null;
+
+  const [allCarts, setAllCarts] = useState<any[]>(cachedCarts || []);
+  const [selectedCart, setSelectedCart] = useState<any | null>(initialCart);
   const [activeTab, setActiveTab] = useState<'TRACE' | 'CHECKLIST'>('TRACE');
 
-  const [traces, setTraces] = useState<any[]>([]);
-  const [sessionAlerts, setSessionAlerts] = useState<any[]>([]);
-  const [closeEvents, setCloseEvents] = useState<any[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [traces, setTraces] = useState<any[]>(initialTrace?.traces || []);
+  const [sessionAlerts, setSessionAlerts] = useState<any[]>(initialTrace?.session_alerts || []);
+  const [closeEvents, setCloseEvents] = useState<any[]>(initialTrace?.recent_close_events || []);
+  const [loading, setLoading] = useState<boolean>(!initialTrace);
   const [runningNow, setRunningNow] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [runMessage, setRunMessage] = useState<{ text: string; type: 'success' | 'warn' | 'error' } | null>(null);

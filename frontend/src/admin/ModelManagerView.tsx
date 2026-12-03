@@ -6,7 +6,11 @@ import {
 import { api } from '../services/api';
 
 export const ModelManagerView: React.FC = () => {
-  const [models, setModels] = useState<any[]>([]);
+  const cachedModels = api.peekCache<any[]>('/admin/models');
+  const cachedHealth = api.peekCache<any>('/admin/model-health');
+  const cachedProds = api.peekCache<any[]>('/products');
+
+  const [models, setModels] = useState<any[]>(cachedModels || []);
   const [modelHealth, setModelHealth] = useState<{
     status: string;
     model_name: string;
@@ -20,12 +24,18 @@ export const ModelManagerView: React.FC = () => {
     confidence_low: number;
     min_margin?: number;
     thresholds_calibrated?: boolean;
-  } | null>(null);
+  } | null>(cachedHealth || null);
 
-  const [totalProductsCount, setTotalProductsCount] = useState<number>(0);
-  const [highThreshold, setHighThreshold] = useState(85);
-  const [lowThreshold, setLowThreshold] = useState(65);
-  const [minMargin, setMinMargin] = useState(8);
+  const [totalProductsCount, setTotalProductsCount] = useState<number>(cachedProds ? cachedProds.length : 0);
+  const [highThreshold, setHighThreshold] = useState(() =>
+    cachedHealth?.confidence_high !== undefined ? Math.round(cachedHealth.confidence_high * 100) : 85
+  );
+  const [lowThreshold, setLowThreshold] = useState(() =>
+    cachedHealth?.confidence_low !== undefined ? Math.round(cachedHealth.confidence_low * 100) : 65
+  );
+  const [minMargin, setMinMargin] = useState(() =>
+    cachedHealth?.min_margin !== undefined ? Math.round(cachedHealth.min_margin * 100) : 8
+  );
   const [savingThresholds, setSavingThresholds] = useState(false);
   const [loading, setLoading] = useState(false);
 

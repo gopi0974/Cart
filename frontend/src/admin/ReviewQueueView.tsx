@@ -6,8 +6,9 @@ import { api } from '../services/api';
 type FeedbackReason = 'true match' | 'wrong item' | 'bad crop' | 'lighting';
 
 export const ReviewQueueView: React.FC = () => {
-  const [cases, setCases] = useState<ReviewCase[]>([]);
-  const [loading, setLoading] = useState(true);
+  const cachedCases = api.peekCache<ReviewCase[]>('/admin/review-queue');
+  const [cases, setCases] = useState<ReviewCase[]>(cachedCases || []);
+  const [loading, setLoading] = useState(!cachedCases);
   const [activeCaseIdx, setActiveCaseIdx] = useState(0);
   const [staffFeedback, setStaffFeedback] = useState<FeedbackReason>('true match');
   const [isSubmitting, setIsSubmitting] = useState(false);

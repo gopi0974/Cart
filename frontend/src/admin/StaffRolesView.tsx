@@ -3,11 +3,13 @@ import { Users, Shield, UserPlus, CheckCircle, Mail, Key, Trash2 } from 'lucide-
 import { api } from '../services/api';
 
 export const StaffRolesView: React.FC = () => {
-  const [staffList, setStaffList] = useState<any[]>([
-    { id: '1', email: 'admin@smartcart.ai', full_name: 'Sarah Jenkins', role: 'ADMIN', is_active: true },
-    { id: '2', email: 'security@smartcart.ai', full_name: 'David Kumar', role: 'SECURITY', is_active: true },
-    { id: '3', email: 'inventory@smartcart.ai', full_name: 'Priya Sharma', role: 'STAFF', is_active: true },
-  ]);
+  const [staffList, setStaffList] = useState<any[]>(() =>
+    api.peekCache<any[]>('/auth/staff') || [
+      { id: '1', email: 'admin@smartcart.ai', full_name: 'Sarah Jenkins', role: 'ADMIN', is_active: true },
+      { id: '2', email: 'security@smartcart.ai', full_name: 'David Kumar', role: 'SECURITY', is_active: true },
+      { id: '3', email: 'inventory@smartcart.ai', full_name: 'Priya Sharma', role: 'STAFF', is_active: true },
+    ]
+  );
   const [showAddModal, setShowAddModal] = useState(false);
   const [form, setForm] = useState({ email: '', full_name: '', password: '', role: 'STAFF' });
   const [loading, setLoading] = useState(false);

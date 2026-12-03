@@ -3,7 +3,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func
+from sqlalchemy import func, case
 from app.database import get_db
 from app.models.cart import Cart
 from app.models.session import CartSession, CartItem
@@ -48,9 +48,13 @@ def get_admin_evidence_signed_url(
 @router.get("/overview")
 def get_overview(db: Session = Depends(get_db)):
     """Executive KPI metrics and live operational status."""
-    total_carts = db.query(Cart).count()
-    active_carts = db.query(Cart).filter(Cart.status.in_(["ACTIVE", "ALERT"])).count()
-    open_incidents = db.query(Alert).filter(Alert.status == "OPEN").count()
+    cart_stats = db.query(
+        func.count(Cart.id),
+        func.coalesce(func.sum(case((Cart.status.in_(["ACTIVE", "ALERT"]), 1), else_=0)), 0),
+    ).one()
+    total_carts = int(cart_stats[0] or 0)
+    active_carts = int(cart_stats[1] or 0)
+    open_incidents = db.query(func.count(Alert.id)).filter(Alert.status == "OPEN").scalar() or 0
     
     # Revenue today (single aggregate query)
     today_start = datetime.combine(date.today(), datetime.min.time())
@@ -109,18 +113,27 @@ def list_carts(db: Session = Depends(get_db)):
     from app.services.device_watchdog import get_frames_per_minute, cart_device_last_seen
 
     carts = db.query(Cart).order_by(Cart.cart_number.asc()).all()
+    cart_ids = [c.id for c in carts]
+    active_sessions_by_cart = {}
+    if cart_ids:
+        active_sessions = (
+            db.query(CartSession)
+            .filter(CartSession.cart_id.in_(cart_ids), CartSession.status == "ACTIVE")
+            .all()
+        )
+        for sess in active_sessions:
+            active_sessions_by_cart.setdefault(sess.cart_id, sess)
+
+    dirty_urls = False
     results = []
     for c in carts:
-        active_sess = db.query(CartSession).filter(
-            CartSession.cart_id == c.id,
-            CartSession.status == "ACTIVE"
-        ).first()
-        
+        active_sess = active_sessions_by_cart.get(c.id)
+
         # Build signed connect url dynamically using current settings.BASE_URL
         signed_url = build_signed_connect_url(c.cart_number, c.qr_code_token)
         if c.signed_connect_url != signed_url:
             c.signed_connect_url = signed_url
-            db.commit()
+            dirty_urls = True
 
         fpm = get_frames_per_minute(c.id) if c.camera_status == "ONLINE" else 0
         last_seen = cart_device_last_seen.get(c.id, c.last_heartbeat)
@@ -141,6 +154,9 @@ def list_carts(db: Session = Depends(get_db)):
             item_count=active_sess.item_count if active_sess else 0,
             total_amount=active_sess.total_amount if active_sess else 0.0
         ))
+
+    if dirty_urls:
+        db.commit()
     return results
 
 @router.post("/carts", response_model=CartRegistrationResponse)
@@ -1457,15 +1473,37 @@ def get_session_items(session_id: str, db: Session = Depends(get_db)):
 @router.get("/review-queue", response_model=List[ReviewCaseResponse])
 def get_review_queue(db: Session = Depends(get_db)):
     """Retrieve low-confidence cases requiring staff human-in-the-loop validation."""
-    cases = db.query(ReviewCase).filter(ReviewCase.status == "PENDING").all()
+    cases = (
+        db.query(ReviewCase)
+        .options(joinedload(ReviewCase.predicted_product))
+        .filter(ReviewCase.status == "PENDING")
+        .all()
+    )
+    if not cases:
+        return []
+
+    barcodes = {c.scanned_barcode for c in cases if c.scanned_barcode}
+    cart_ids = {c.cart_id for c in cases if c.cart_id}
+    alert_ids = {c.alert_id for c in cases if c.alert_id}
+
+    prods_by_barcode = {
+        p.barcode: p
+        for p in (db.query(Product).filter(Product.barcode.in_(barcodes)).all() if barcodes else [])
+    }
+    carts_by_id = {
+        ct.id: ct
+        for ct in (db.query(Cart).filter(Cart.id.in_(cart_ids)).all() if cart_ids else [])
+    }
+    alerts_by_id = {
+        al.id: al
+        for al in (db.query(Alert).filter(Alert.id.in_(alert_ids)).all() if alert_ids else [])
+    }
+
     result = []
     for c in cases:
-        scanned_prod = None
-        if c.scanned_barcode:
-            scanned_prod = db.query(Product).filter(Product.barcode == c.scanned_barcode).first()
-        
-        cart = db.query(Cart).filter(Cart.id == c.cart_id).first()
-        alert = db.query(Alert).filter(Alert.id == c.alert_id).first()
+        scanned_prod = prods_by_barcode.get(c.scanned_barcode) if c.scanned_barcode else None
+        cart = carts_by_id.get(c.cart_id)
+        alert = alerts_by_id.get(c.alert_id)
         is_withheld = (alert and alert.alert_type in ("NEEDS_STAFF_CHECK", "FACE_IN_PACKAGING_WITHHELD")) or not c.evidence_image_url or "images.unsplash.com" in (c.evidence_image_url or "")
         evidence_status = "frame withheld (face detected)" if is_withheld else "recorded crop"
 
@@ -1590,10 +1628,15 @@ def get_model_health(db: Session = Depends(get_db)):
     from app.models.product import ProductEmbedding
     from app.services.cart_state_machine import CartStateMachine
 
-    total_vectors = db.query(ProductEmbedding).count()
-    enrolled_products = db.query(func.count(func.distinct(ProductEmbedding.product_id))).scalar() or 0
-    latest_emb = db.query(ProductEmbedding).order_by(ProductEmbedding.created_at.desc()).first()
-    last_enrollment_time = latest_emb.created_at.isoformat() if (latest_emb and latest_emb.created_at) else None
+    emb_stats = db.query(
+        func.count(ProductEmbedding.id),
+        func.count(func.distinct(ProductEmbedding.product_id)),
+        func.max(ProductEmbedding.created_at),
+    ).one()
+    total_vectors = int(emb_stats[0] or 0)
+    enrolled_products = int(emb_stats[1] or 0)
+    latest_created_at = emb_stats[2]
+    last_enrollment_time = latest_created_at.isoformat() if latest_created_at else None
 
     offline_cached = (os.path.exists(LOCAL_MODEL_DIR) and len(os.listdir(LOCAL_MODEL_DIR)) > 0) or \
                      (os.path.exists(FALLBACK_MODEL_DIR) and len(os.listdir(FALLBACK_MODEL_DIR)) > 0)
@@ -1787,15 +1830,24 @@ def get_audit_logs(
 @router.get("/reports")
 def get_reports(db: Session = Depends(get_db)):
     """Sales, mismatch, and theft prevention statistical report."""
-    total_txs = db.query(Transaction).filter(Transaction.status == "SUCCESS").all()
-    gross_sales = sum(tx.amount for tx in total_txs)
-    
-    total_alerts = db.query(Alert).count()
-    unscanned_alerts = db.query(Alert).filter(Alert.alert_type == "UNSCANNED_ITEM").count()
-    mismatch_alerts = db.query(Alert).filter(Alert.alert_type == "MISMATCH_ITEM").count()
+    tx_stats = db.query(
+        func.count(Transaction.id),
+        func.coalesce(func.sum(Transaction.amount), 0.0),
+    ).filter(Transaction.status == "SUCCESS").one()
+    total_transactions = int(tx_stats[0] or 0)
+    gross_sales = float(tx_stats[1] or 0.0)
+
+    alert_stats = db.query(
+        func.count(Alert.id),
+        func.coalesce(func.sum(case((Alert.alert_type == "UNSCANNED_ITEM", 1), else_=0)), 0),
+        func.coalesce(func.sum(case((Alert.alert_type == "MISMATCH_ITEM", 1), else_=0)), 0),
+    ).one()
+    total_alerts = int(alert_stats[0] or 0)
+    unscanned_alerts = int(alert_stats[1] or 0)
+    mismatch_alerts = int(alert_stats[2] or 0)
 
     return {
-        "total_transactions": len(total_txs),
+        "total_transactions": total_transactions,
         "gross_sales": round(gross_sales, 2),
         "theft_prevention_stats": {
             "total_alerts_intercepted": total_alerts,

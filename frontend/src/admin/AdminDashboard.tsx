@@ -7,12 +7,13 @@ interface Props {
 }
 
 export const AdminDashboard: React.FC<Props> = ({ onNavigate }) => {
-  const [metrics, setMetrics] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
+  const cachedOverview = api.peekCache('/admin/overview');
+  const [metrics, setMetrics] = useState<any>(cachedOverview);
+  const [loading, setLoading] = useState(!cachedOverview);
 
-  const loadData = async () => {
+  const loadData = async (force: boolean = false) => {
     try {
-      const data = await api.getAdminOverview();
+      const data = await api.getAdminOverview(force);
       setMetrics(data);
     } catch (e) {
       console.error('Failed to load admin overview:', e);
@@ -22,8 +23,8 @@ export const AdminDashboard: React.FC<Props> = ({ onNavigate }) => {
   };
 
   useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 5000); // 5s polling for live metrics
+    loadData(false);
+    const interval = setInterval(() => loadData(false), 5000); // 5s polling for live metrics
     return () => clearInterval(interval);
   }, []);
 
@@ -41,7 +42,7 @@ export const AdminDashboard: React.FC<Props> = ({ onNavigate }) => {
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={loadData}
+            onClick={() => loadData(true)}
             className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-600 dark:text-slate-300 transition-all text-xs flex items-center gap-1.5 shadow-sm"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />

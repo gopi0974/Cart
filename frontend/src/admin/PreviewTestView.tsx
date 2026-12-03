@@ -13,8 +13,11 @@ interface Props {
 }
 
 export const PreviewTestView: React.FC<Props> = ({ initialProduct, onBackToCatalog }) => {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [selectedBarcode, setSelectedBarcode] = useState<string>(initialProduct?.barcode || '');
+  const cachedProds = api.peekCache<Product[]>('/products');
+  const [products, setProducts] = useState<Product[]>(cachedProds || []);
+  const [selectedBarcode, setSelectedBarcode] = useState<string>(
+    initialProduct?.barcode || (cachedProds && cachedProds.length > 0 ? cachedProds[0].barcode : '')
+  );
   const [testResult, setTestResult] = useState<any>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);

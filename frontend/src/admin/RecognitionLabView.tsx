@@ -8,12 +8,14 @@ import { Product } from '../types';
 import { CameraHelper } from '../services/cameraHelper';
 
 export const RecognitionLabView: React.FC = () => {
-  const [products, setProducts] = useState<Product[]>([]);
-  const [selectedBarcode, setSelectedBarcode] = useState<string>('');
+  const cachedProds = api.peekCache<Product[]>('/products');
+  const cachedLabResults = api.peekCache<any>('/vision/recognition-lab/results');
+  const [products, setProducts] = useState<Product[]>(cachedProds || []);
+  const [selectedBarcode, setSelectedBarcode] = useState<string>(() => (cachedProds && cachedProds.length > 0 ? cachedProds[0].barcode : ''));
   const [angleLabel, setAngleLabel] = useState<string>('OVERHEAD');
   const [loading, setLoading] = useState<boolean>(false);
   const [evaluating, setEvaluating] = useState<boolean>(false);
-  const [results, setResults] = useState<any>(null);
+  const [results, setResults] = useState<any>(cachedLabResults || null);
   const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'SENSITIVITY' | 'CONFUSION' | 'PHOTOS'>('OVERVIEW');
   const [selectedMarginFilter, setSelectedMarginFilter] = useState<number>(0.10);
   const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);

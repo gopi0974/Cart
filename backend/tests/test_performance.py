@@ -214,3 +214,35 @@ def test_benchmark_endpoint_latencies(monkeypatch):
     print(f"GET /api/v1/shopper/{{id}}: {ms_shopper:.2f}ms | Queries: {res_shopper.headers.get('X-DB-Queries')}")
     print(f"GET /api/v1/products (DB query): {ms_prod_uncached:.2f}ms | Queries: {res_prod_uncached.headers.get('X-DB-Queries')}")
     print(f"GET /api/v1/products (TTL cache): {ms_prod_cached:.2f}ms | Queries: {res_prod_cached.headers.get('X-DB-Queries')}")
+
+
+def test_admin_endpoints_batched_and_active_jobs_endpoint():
+    """
+    Verify /api/v1/vision/active-jobs batch endpoint, /api/v1/admin/carts,
+    /api/v1/admin/overview, and /api/v1/admin/reports execute cleanly with bounded queries.
+    """
+    from app.utils.security import create_access_token
+
+    token = create_access_token({"sub": "admin.perf@smartcart.internal", "role": "ADMIN"})
+    headers = {"Authorization": f"Bearer {token}"}
+    client = TestClient(app)
+
+    res_jobs = client.get("/api/v1/vision/active-jobs", headers=headers)
+    assert res_jobs.status_code == 200
+    assert "jobs_by_product" in res_jobs.json()
+    assert int(res_jobs.headers["X-DB-Queries"]) <= 2
+
+    res_carts = client.get("/api/v1/admin/carts", headers=headers)
+    assert res_carts.status_code == 200
+    assert len(res_carts.json()) == 1
+    assert int(res_carts.headers["X-DB-Queries"]) <= 4
+
+    res_overview = client.get("/api/v1/admin/overview", headers=headers)
+    assert res_overview.status_code == 200
+    assert "total_carts" in res_overview.json()
+    assert int(res_overview.headers["X-DB-Queries"]) <= 6
+
+    res_reports = client.get("/api/v1/admin/reports", headers=headers)
+    assert res_reports.status_code == 200
+    assert "theft_prevention_stats" in res_reports.json()
+    assert int(res_reports.headers["X-DB-Queries"]) <= 3

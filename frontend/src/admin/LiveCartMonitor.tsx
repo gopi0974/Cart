@@ -4,13 +4,14 @@ import { CartFleetItem, CartItem } from '../types';
 import { api } from '../services/api';
 
 export const LiveCartMonitor: React.FC = () => {
-  const [carts, setCarts] = useState<CartFleetItem[]>([]);
+  const cachedCarts = api.peekCache<CartFleetItem[]>('/admin/carts');
+  const [carts, setCarts] = useState<CartFleetItem[]>(cachedCarts || []);
   const [filter, setFilter] = useState<'ALL' | 'ACTIVE' | 'ALERT' | 'IDLE'>('ALL');
   const [selectedCart, setSelectedCart] = useState<CartFleetItem | null>(null);
   const [modalTab, setModalTab] = useState<'ITEMS' | 'CAMERA'>('ITEMS');
   const [sessionItems, setSessionItems] = useState<CartItem[]>([]);
   const [itemsLoading, setItemsLoading] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!cachedCarts);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
 
   // Force removal modal state

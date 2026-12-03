@@ -20,9 +20,11 @@ interface Props {
 }
 
 export const RulesChecklistPanel: React.FC<Props> = ({ selectedCartId, cartNumber }) => {
-  const [rules, setRules] = useState<any[]>([]);
-  const [cartStatus, setCartStatus] = useState<any | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const cacheKey = selectedCartId ? `/admin/rules/checklist?cart_id=${encodeURIComponent(selectedCartId)}` : '/admin/rules/checklist';
+  const cachedChecklist = api.peekCache<any>(cacheKey);
+  const [rules, setRules] = useState<any[]>(cachedChecklist?.rules || []);
+  const [cartStatus, setCartStatus] = useState<any | null>(cachedChecklist?.cart_status || null);
+  const [loading, setLoading] = useState<boolean>(!cachedChecklist);
   const [error, setError] = useState<string | null>(null);
   const [expandedRule, setExpandedRule] = useState<string | null>(null);
 

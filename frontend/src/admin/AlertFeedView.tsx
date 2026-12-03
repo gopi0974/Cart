@@ -4,8 +4,8 @@ import { AdminAlert } from '../types';
 import { api } from '../services/api';
 
 export const AlertFeedView: React.FC = () => {
-  const [alerts, setAlerts] = useState<AdminAlert[]>([]);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'OPEN' | 'RESOLVED'>('OPEN');
+  const [alerts, setAlerts] = useState<AdminAlert[]>(() => api.peekCache<AdminAlert[]>('/admin/alerts?status=OPEN') || []);
   const [selectedAlert, setSelectedAlert] = useState<AdminAlert | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState('');
   const [loading, setLoading] = useState(false);

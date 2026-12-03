@@ -45,6 +45,56 @@ export interface FriendlyApiError extends Error {
   statusCode?: number;
 }
 
+interface CacheEntry<T = any> {
+  data: T;
+  timestamp: number;
+}
+
+const swrCache = new Map<string, CacheEntry>();
+const inFlightGets = new Map<string, Promise<any>>();
+
+function invalidateCache(prefixes: string[]): void {
+  for (const key of Array.from(swrCache.keys())) {
+    if (prefixes.some((prefix) => key.startsWith(prefix))) {
+      swrCache.delete(key);
+    }
+  }
+}
+
+async function cachedGet<T>(
+  endpoint: string,
+  options: { ttlMs?: number; force?: boolean; cacheKey?: string } = {}
+): Promise<T> {
+  const key = options.cacheKey || endpoint;
+  const ttlMs = options.ttlMs ?? 10000;
+  const force = Boolean(options.force);
+
+  if (!force) {
+    const cached = swrCache.get(key);
+    if (cached && Date.now() - cached.timestamp < ttlMs) {
+      return cached.data as T;
+    }
+    const pending = inFlightGets.get(key);
+    if (pending) {
+      return pending as Promise<T>;
+    }
+  }
+
+  const fetchPromise = request<T>(endpoint)
+    .then((data) => {
+      swrCache.set(key, { data, timestamp: Date.now() });
+      return data;
+    })
+    .finally(() => {
+      if (inFlightGets.get(key) === fetchPromise) {
+        inFlightGets.delete(key);
+      }
+    });
+
+  inFlightGets.set(key, fetchPromise);
+  return fetchPromise;
+}
+
 async function request<T>(endpoint: string, options: RequestInit = {}, retries = 3): Promise<T> {
   const isFullUrl = endpoint.startsWith('http://') || endpoint.startsWith('https://');
   const baseUrl = getApiBaseUrl();
@@ -221,19 +271,21 @@ export const api = {
     });
   },
 
-  async getStaff(): Promise<any[]> {
-    return request('/auth/staff');
+  async getStaff(force: boolean = false): Promise<any[]> {
+    return cachedGet('/auth/staff', { ttlMs: 30000, force });
   },
 
   async createStaff(data: any): Promise<any> {
-    return request('/auth/staff', {
+    const res = await request('/auth/staff', {
       method: 'POST',
       body: JSON.stringify(data),
     });
+    invalidateCache(['/auth/staff']);
+    return res;
   },
 
-  async getReports(): Promise<any> {
-    return request('/admin/reports');
+  async getReports(force: boolean = false): Promise<any> {
+    return cachedGet('/admin/reports', { ttlMs: 20000, force });
   },
 
   // Shopper Mobile Endpoints
@@ -343,7 +395,18 @@ export const api = {
     return request('/health');
   },
 
+  peekCache<T = any>(key: string): T | null {
+    const entry = swrCache.get(key);
+    return entry ? (entry.data as T) : null;
+  },
+
+  invalidateCaches(prefixes: string[]): void {
+    invalidateCache(prefixes);
+  },
+
   clearAllCaches(): void {
+    swrCache.clear();
+    inFlightGets.clear();
     if (typeof sessionStorage !== 'undefined') {
       try {
         sessionStorage.clear();
@@ -391,77 +454,102 @@ export const api = {
     _response_time_ms?: number;
     _db_queries?: number;
   }> {
-    return request(`/admin/system-health${fresh ? '?fresh=true' : ''}`);
+    const endpoint = `/admin/system-health${fresh ? '?fresh=true' : ''}`;
+    return cachedGet(endpoint, {
+      cacheKey: '/admin/system-health',
+      ttlMs: 12000,
+      force: fresh,
+    });
   },
 
   // Products Master
-  async getProducts(search?: string, category?: string): Promise<Product[]> {
+  async getProducts(search?: string, category?: string, force: boolean = false): Promise<Product[]> {
     const params = new URLSearchParams();
     if (search) params.append('search', search);
     if (category) params.append('category', category);
-    return request<Product[]>(`/products?${params.toString()}`);
+    const qs = params.toString();
+    const endpoint = `/products?${qs}`;
+    // Cache unfiltered default catalog longer (30s) and reuse across Overview, Products, 360 Scan, Preview, Recognition Lab
+    const isDefault = !search && (!category || category === 'All');
+    return cachedGet<Product[]>(endpoint, {
+      cacheKey: isDefault ? '/products' : endpoint,
+      ttlMs: isDefault ? 30000 : 10000,
+      force,
+    });
   },
 
   async createProduct(data: Partial<Product>): Promise<Product> {
-    return request<Product>('/products', {
+    const res = await request<Product>('/products', {
       method: 'POST',
       body: JSON.stringify(data),
     });
+    invalidateCache(['/products', '/admin/system-health', '/admin/model-health']);
+    return res;
   },
 
   async updateProduct(productId: string, data: Partial<Product>): Promise<Product> {
-    return request<Product>(`/products/${productId}`, {
+    const res = await request<Product>(`/products/${productId}`, {
       method: 'PUT',
       body: JSON.stringify(data),
     });
+    invalidateCache(['/products', '/admin/system-health']);
+    return res;
   },
 
   async deleteProduct(productId: string) {
-    return request<{ status: string; message: string; product_id: string; product_name: string }>(
+    const res = await request<{ status: string; message: string; product_id: string; product_name: string }>(
       `/products/${productId}`,
       { method: 'DELETE' }
     );
+    invalidateCache(['/products', '/admin/system-health', '/admin/model-health']);
+    return res;
   },
 
   async restoreProduct(productId: string) {
-    return request<{ status: string; message: string }>(`/products/${productId}/restore`, {
+    const res = await request<{ status: string; message: string }>(`/products/${productId}/restore`, {
       method: 'POST',
     });
+    invalidateCache(['/products', '/admin/system-health', '/admin/model-health']);
+    return res;
   },
 
   async bulkDeleteProducts(productIds: string[]) {
-    return request<{ status: string; message: string; deleted_count: number; deleted_names: string[] }>(
+    const res = await request<{ status: string; message: string; deleted_count: number; deleted_names: string[] }>(
       '/products/bulk-delete',
       {
         method: 'POST',
         body: JSON.stringify({ product_ids: productIds }),
       }
     );
+    invalidateCache(['/products', '/admin/system-health', '/admin/model-health']);
+    return res;
   },
 
   async bulkUploadCSV(file: File): Promise<{ success_count: number; error_count: number; errors: string[] }> {
     const formData = new FormData();
     formData.append('file', file);
-    return request('/products/bulk-upload', {
+    const res = await request<{ success_count: number; error_count: number; errors: string[] }>('/products/bulk-upload', {
       method: 'POST',
       body: formData,
     });
+    invalidateCache(['/products', '/admin/system-health', '/admin/model-health']);
+    return res;
   },
 
   // Admin Fleet & Incident Management
-  async getAdminOverview() {
-    return request<{
+  async getAdminOverview(force: boolean = false) {
+    return cachedGet<{
       active_carts: number;
       total_carts: number;
       revenue_today: number;
       open_incidents: number;
       ai_accuracy: number;
       recent_alerts: any[];
-    }>('/admin/overview');
+    }>('/admin/overview', { ttlMs: 4000, force });
   },
 
-  async getAdminCarts(): Promise<CartFleetItem[]> {
-    return request<CartFleetItem[]>('/admin/carts');
+  async getAdminCarts(force: boolean = false): Promise<CartFleetItem[]> {
+    return cachedGet<CartFleetItem[]>('/admin/carts', { ttlMs: 3000, force });
   },
 
   async getCartCameraPreview(cartId: string): Promise<{
@@ -480,64 +568,80 @@ export const api = {
   },
 
   async registerCart(cartNumber: string): Promise<CartRegistrationResult> {
-    return request<CartRegistrationResult>('/admin/carts', {
+    const res = await request<CartRegistrationResult>('/admin/carts', {
       method: 'POST',
       body: JSON.stringify({ cart_number: cartNumber }),
     });
+    invalidateCache(['/admin/carts', '/admin/overview']);
+    return res;
   },
 
   async regenerateCartQR(cartId: string): Promise<CartFleetItem> {
-    return request<CartFleetItem>(`/admin/carts/${cartId}/regenerate-qr`, {
+    const res = await request<CartFleetItem>(`/admin/carts/${cartId}/regenerate-qr`, {
       method: 'POST',
     });
+    invalidateCache(['/admin/carts']);
+    return res;
   },
 
   async regenerateDeviceToken(cartId: string): Promise<CartRegistrationResult> {
-    return request<CartRegistrationResult>(`/admin/carts/${cartId}/regenerate-token`, {
+    const res = await request<CartRegistrationResult>(`/admin/carts/${cartId}/regenerate-token`, {
       method: 'POST',
     });
+    invalidateCache(['/admin/carts']);
+    return res;
   },
 
   async toggleCartStatus(cartId: string): Promise<CartFleetItem> {
-    return request<CartFleetItem>(`/admin/carts/${cartId}/toggle-status`, {
+    const res = await request<CartFleetItem>(`/admin/carts/${cartId}/toggle-status`, {
       method: 'POST',
     });
+    invalidateCache(['/admin/carts', '/admin/overview']);
+    return res;
   },
 
   async resetCartSession(cartId: string): Promise<{ status: string; message: string }> {
-    return request<{ status: string; message: string }>(`/admin/carts/${cartId}/reset-session`, {
+    const res = await request<{ status: string; message: string }>(`/admin/carts/${cartId}/reset-session`, {
       method: 'POST',
     });
+    invalidateCache(['/admin/carts', '/admin/overview', '/admin/alerts', '/admin/rules/checklist']);
+    return res;
   },
 
   async captureCartReference(cartId: string): Promise<{ status: string; message: string; reference_image_path: string }> {
-    return request<{ status: string; message: string; reference_image_path: string }>(`/admin/carts/${cartId}/capture-reference`, {
+    const res = await request<{ status: string; message: string; reference_image_path: string }>(`/admin/carts/${cartId}/capture-reference`, {
       method: 'POST',
       body: JSON.stringify({}),
     });
+    invalidateCache(['/admin/carts', '/admin/rules/checklist']);
+    return res;
   },
 
   async updateCart(cartId: string, updates: Partial<{ cart_number: string; status: string; is_enabled: boolean; battery_level: number; camera_status: string }>): Promise<CartFleetItem> {
-    return request<CartFleetItem>(`/admin/carts/${cartId}`, {
+    const res = await request<CartFleetItem>(`/admin/carts/${cartId}`, {
       method: 'PATCH',
       body: JSON.stringify(updates),
     });
+    invalidateCache(['/admin/carts', '/admin/overview']);
+    return res;
   },
 
-  async getAdminAlerts(status?: string): Promise<AdminAlert[]> {
+  async getAdminAlerts(status?: string, force: boolean = false): Promise<AdminAlert[]> {
     const q = status ? `?status=${status}` : '';
-    return request<AdminAlert[]>(`/admin/alerts${q}`);
+    return cachedGet<AdminAlert[]>(`/admin/alerts${q}`, { ttlMs: 3000, force });
   },
 
   async resolveAlert(alertId: string, notes: string, action: string = 'RESOLVED'): Promise<AdminAlert> {
-    return request<AdminAlert>(`/admin/alerts/${alertId}`, {
+    const res = await request<AdminAlert>(`/admin/alerts/${alertId}`, {
       method: 'PATCH',
       body: JSON.stringify({ resolution_notes: notes, action }),
     });
+    invalidateCache(['/admin/alerts', '/admin/overview', '/admin/carts', '/admin/rules/checklist', '/admin/reports']);
+    return res;
   },
 
   async forceRemoveFromAlert(alertId: string, reason: string, cartItemId?: string, barcode?: string) {
-    return request<{
+    const res = await request<{
       status: string;
       message: string;
       product_name: string;
@@ -547,10 +651,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason, cart_item_id: cartItemId, barcode }),
     });
+    invalidateCache(['/admin/alerts', '/admin/overview', '/admin/carts', '/admin/sessions/', '/admin/rules/checklist']);
+    return res;
   },
 
   async forceRemoveSessionItem(sessionId: string, itemId: string, reason: string) {
-    return request<{
+    const res = await request<{
       status: string;
       message: string;
       product_name: string;
@@ -560,6 +666,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ reason }),
     });
+    invalidateCache(['/admin/carts', '/admin/overview', '/admin/alerts', `/admin/sessions/${sessionId}/items`]);
+    return res;
   },
 
   async getAdminSessionItems(sessionId: string) {
@@ -575,22 +683,24 @@ export const api = {
   },
 
 
-  async getReviewQueue(): Promise<ReviewCase[]> {
-    return request<ReviewCase[]>('/admin/review-queue');
+  async getReviewQueue(force: boolean = false): Promise<ReviewCase[]> {
+    return cachedGet<ReviewCase[]>('/admin/review-queue', { ttlMs: 4000, force });
   },
 
   async submitReviewDecision(caseId: string, decision: 'APPROVE' | 'REJECT', notes?: string) {
-    return request(`/admin/review-queue/${caseId}/decision`, {
+    const res = await request(`/admin/review-queue/${caseId}/decision`, {
       method: 'POST',
       body: JSON.stringify({ decision, notes, save_for_training: true }),
     });
+    invalidateCache(['/admin/review-queue', '/admin/alerts', '/admin/overview']);
+    return res;
   },
 
-  async getModels() {
-    return request<any[]>('/admin/models');
+  async getModels(force: boolean = false) {
+    return cachedGet<any[]>('/admin/models', { ttlMs: 25000, force });
   },
 
-  async getModelHealth(): Promise<{
+  async getModelHealth(force: boolean = false): Promise<{
     status: string;
     model_name: string;
     model_version: string;
@@ -604,11 +714,11 @@ export const api = {
     min_margin?: number;
     thresholds_calibrated?: boolean;
   }> {
-    return request('/admin/model-health');
+    return cachedGet('/admin/model-health', { ttlMs: 15000, force });
   },
 
   async updateModelThresholds(confidenceHigh: number, confidenceLow: number, minMargin?: number) {
-    return request('/admin/model-thresholds', {
+    const res = await request('/admin/model-thresholds', {
       method: 'POST',
       body: JSON.stringify({
         confidence_high: confidenceHigh,
@@ -616,10 +726,14 @@ export const api = {
         ...(minMargin !== undefined ? { min_margin: minMargin } : {}),
       }),
     });
+    invalidateCache(['/admin/model-health', '/vision/calibration/stats']);
+    return res;
   },
 
   async activateModel(modelId: string) {
-    return request(`/admin/models/${modelId}/activate`, { method: 'POST' });
+    const res = await request(`/admin/models/${modelId}/activate`, { method: 'POST' });
+    invalidateCache(['/admin/models', '/admin/model-health', '/admin/overview']);
+    return res;
   },
 
   // Vision Simulator & 360 Scan
@@ -669,13 +783,15 @@ export const api = {
         }
   ) {
     const body = Array.isArray(payload) ? { captures: payload } : payload;
-    return request<ScanJobResponse>(
+    const res = await request<ScanJobResponse>(
       `/vision/products/${productId}/360-scan/complete`,
       {
         method: 'POST',
         body: JSON.stringify(body),
       }
     );
+    invalidateCache(['/products', '/admin/system-health', '/admin/model-health', '/vision/active-jobs']);
+    return res;
   },
 
   async getScanJob(jobId: string) {
@@ -685,7 +801,7 @@ export const api = {
   },
 
   async retryScanJob(jobId: string, payload?: { confirm_partial?: boolean }) {
-    return request<{
+    const res = await request<{
       status: string;
       job_id?: string;
       message: string;
@@ -701,24 +817,30 @@ export const api = {
         body: JSON.stringify(payload || {}),
       }
     );
+    invalidateCache(['/vision/active-jobs']);
+    return res;
   },
 
   async cancelScanJob(jobId: string) {
-    return request<{ status: string; job_id: string; message: string }>(
+    const res = await request<{ status: string; job_id: string; message: string }>(
       `/vision/jobs/${jobId}/cancel`,
       {
         method: 'POST',
       }
     );
+    invalidateCache(['/vision/active-jobs']);
+    return res;
   },
 
   async deleteScanJob(jobId: string) {
-    return request<{ status: string; job_id: string; message: string }>(
+    const res = await request<{ status: string; job_id: string; message: string }>(
       `/vision/jobs/${jobId}`,
       {
         method: 'DELETE',
       }
     );
+    invalidateCache(['/vision/active-jobs']);
+    return res;
   },
 
   async logAuditOverride(payload: {
@@ -735,6 +857,12 @@ export const api = {
         body: JSON.stringify(payload),
       }
     );
+  },
+
+  async getActiveScanJobs() {
+    return cachedGet<{ jobs_by_product: Record<string, ScanJobResponse> }>('/vision/active-jobs', {
+      ttlMs: 2500,
+    });
   },
 
   async getProductActiveJob(productId: string) {
@@ -825,8 +953,8 @@ export const api = {
     });
   },
 
-  async getCartVerificationTrace(cartId: string, limit: number = 20) {
-    return request<{
+  async getCartVerificationTrace(cartId: string, limit: number = 20, force: boolean = false) {
+    return cachedGet<{
       cart_id: string;
       cart_number: string;
       camera_status: string;
@@ -841,12 +969,12 @@ export const api = {
         cart_number: string;
       }>;
       traces: any[];
-    }>(`/admin/carts/${cartId}/verification-trace?limit=${limit}`);
+    }>(`/admin/carts/${cartId}/verification-trace?limit=${limit}`, { ttlMs: 4000, force });
   },
 
-  async getRulesChecklist(cartId?: string) {
+  async getRulesChecklist(cartId?: string, force: boolean = false) {
     const query = cartId ? `?cart_id=${encodeURIComponent(cartId)}` : '';
-    return request<{
+    return cachedGet<{
       rules: Array<{
         id: string;
         name: string;
@@ -875,7 +1003,7 @@ export const api = {
         r6_passed: boolean;
         r9_passed: boolean;
       };
-    }>(`/admin/rules/checklist${query}`);
+    }>(`/admin/rules/checklist${query}`, { ttlMs: 20000, force });
   },
 
   async runCartVerificationNow(cartId: string) {
@@ -927,8 +1055,8 @@ export const api = {
     });
   },
 
-  async getRecognitionLabResults() {
-    return request<{
+  async getRecognitionLabResults(force: boolean = false) {
+    return cachedGet<{
       total_samples: number;
       unique_products_count: number;
       overall_top1_accuracy: number;
@@ -960,18 +1088,88 @@ export const api = {
         }>;
       };
       data_origin_statement: string;
-    }>('/vision/recognition-lab/results');
+    }>('/vision/recognition-lab/results', { ttlMs: 15000, force });
   },
 
   async resetRecognitionLab() {
-    return request<{ status: string; cleared_count: number; message: string }>('/vision/recognition-lab/reset', {
+    const res = await request<{ status: string; cleared_count: number; message: string }>('/vision/recognition-lab/reset', {
       method: 'POST',
     });
+    invalidateCache(['/vision/recognition-lab/results']);
+    return res;
   },
 
   async deleteRecognitionLabSample(sampleId: string) {
-    return request<{ status: string; sample_id: string }>(`/vision/recognition-lab/sample/${sampleId}`, {
+    const res = await request<{ status: string; sample_id: string }>(`/vision/recognition-lab/sample/${sampleId}`, {
       method: 'DELETE',
+    });
+    invalidateCache(['/vision/recognition-lab/results']);
+    return res;
+  },
+
+  prefetchAdminRoute(routeId: string): void {
+    switch (routeId) {
+      case 'DASHBOARD':
+        this.getAdminOverview().catch(() => {});
+        break;
+      case 'FLEET':
+      case 'CARTS_REGISTRY':
+        this.getAdminCarts().catch(() => {});
+        break;
+      case 'ALERTS':
+        this.getAdminAlerts('OPEN').catch(() => {});
+        break;
+      case 'REVIEWS':
+        this.getReviewQueue().catch(() => {});
+        break;
+      case 'PRODUCTS':
+      case 'SCAN_360':
+      case 'PREVIEW_TEST':
+        this.getProducts().catch(() => {});
+        break;
+      case 'RECOGNITION_LAB':
+        this.getProducts().catch(() => {});
+        this.getRecognitionLabResults().catch(() => {});
+        break;
+      case 'MODEL_DETAILS':
+        this.getModels().catch(() => {});
+        this.getModelHealth().catch(() => {});
+        this.getProducts().catch(() => {});
+        this.getAdminCarts().catch(() => {});
+        this.getRulesChecklist().catch(() => {});
+        break;
+      case 'SYSTEM':
+        this.getSystemHealth(false).catch(() => {});
+        break;
+      case 'REPORTS':
+        this.getAdminOverview().catch(() => {});
+        this.getReports().catch(() => {});
+        break;
+      case 'STAFF':
+        this.getStaff().catch(() => {});
+        break;
+    }
+  },
+
+  prefetchAdminWorkspace(): void {
+    // Warm primary endpoints immediately; secondary ones follow shortly after to avoid crowding Render's DB pool
+    Promise.allSettled([
+      this.getProducts(),
+      this.getAdminCarts(),
+      this.getAdminOverview(),
+      this.getSystemHealth(false),
+    ]).then(() => {
+      setTimeout(() => {
+        Promise.allSettled([
+          this.getModels(),
+          this.getModelHealth(),
+          this.getAdminAlerts('OPEN'),
+          this.getReviewQueue(),
+          this.getReports(),
+          this.getStaff(),
+          this.getRulesChecklist(),
+        ]).catch(() => {});
+      }, 250);
     });
   },
 };

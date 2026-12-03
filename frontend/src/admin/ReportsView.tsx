@@ -4,8 +4,8 @@ import { api } from '../services/api';
 
 export const ReportsView: React.FC = () => {
   const [timeRange, setTimeRange] = useState<'TODAY' | 'WEEK' | 'MONTH'>('TODAY');
-  const [metrics, setMetrics] = useState<any>(null);
-  const [reportStats, setReportStats] = useState<any>(null);
+  const [metrics, setMetrics] = useState<any>(() => api.peekCache('/admin/overview'));
+  const [reportStats, setReportStats] = useState<any>(() => api.peekCache('/admin/reports'));
 
   useEffect(() => {
     api.getAdminOverview().then(setMetrics).catch(() => {});

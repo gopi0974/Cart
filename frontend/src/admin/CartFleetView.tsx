@@ -11,8 +11,9 @@ import { wsRegistry } from '../services/wsRegistry';
 import { VerificationTraceView } from './VerificationTraceView';
 
 export const CartFleetView: React.FC = () => {
-  const [carts, setCarts] = useState<CartFleetItem[]>([]);
+  const [carts, setCarts] = useState<CartFleetItem[]>(() => api.peekCache<CartFleetItem[]>('/admin/carts') || []);
   const [qrImages, setQrImages] = useState<Record<string, string>>({});
+  const qrCacheRef = React.useRef<Record<string, { url: string; dataUrl: string }>>({});
   const [newCartNumber, setNewCartNumber] = useState('');
   const [loading, setLoading] = useState(false);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -54,18 +55,25 @@ export const CartFleetView: React.FC = () => {
         setNewCartNumber('CART-001');
       }
 
-      // Generate visual QR data URLs strictly from server signed_connect_url (never silently use localhost)
+      // Generate visual QR data URLs strictly from server signed_connect_url, memoized by URL
       const qrMap: Record<string, string> = {};
       for (const c of data) {
         if (c.signed_connect_url) {
-          try {
-            qrMap[c.id] = await QRCode.toDataURL(c.signed_connect_url, { 
-              width: 320, 
-              margin: 1,
-              color: { dark: '#0F172A', light: '#FFFFFF' }
-            });
-          } catch (e) {
-            console.error('Failed to generate QR for cart', c.cart_number, e);
+          const cachedQr = qrCacheRef.current[c.id];
+          if (cachedQr && cachedQr.url === c.signed_connect_url) {
+            qrMap[c.id] = cachedQr.dataUrl;
+          } else {
+            try {
+              const dataUrl = await QRCode.toDataURL(c.signed_connect_url, {
+                width: 320,
+                margin: 1,
+                color: { dark: '#0F172A', light: '#FFFFFF' }
+              });
+              qrCacheRef.current[c.id] = { url: c.signed_connect_url, dataUrl };
+              qrMap[c.id] = dataUrl;
+            } catch (e) {
+              console.error('Failed to generate QR for cart', c.cart_number, e);
+            }
           }
         }
       }

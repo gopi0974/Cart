@@ -253,14 +253,16 @@ export const AdminPortal: React.FC = () => {
   });
 
   const [targetProduct, setTargetProduct] = useState<Product | null>(null);
-  const [productList, setProductList] = useState<Product[]>([]);
+  const [productList, setProductList] = useState<Product[]>(() => api.peekCache<Product[]>('/products') || []);
   const [loadingProducts, setLoadingProducts] = useState<boolean>(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(() => {
     return document.documentElement.classList.contains('dark');
   });
-  const [healthData, setHealthData] = useState<any>(null);
-  const [backendStatus, setBackendStatus] = useState<'CONNECTED' | 'WAKING_UP' | 'OFFLINE'>('WAKING_UP');
+  const [healthData, setHealthData] = useState<any>(() => api.peekCache('/admin/system-health'));
+  const [backendStatus, setBackendStatus] = useState<'CONNECTED' | 'WAKING_UP' | 'OFFLINE'>(() =>
+    api.peekCache('/admin/system-health') ? 'CONNECTED' : 'WAKING_UP'
+  );
   const [sessionExpiredMsg, setSessionExpiredMsg] = useState<string | null>(null);
 
   const currentRouteKey = useMemo(() => matchAdminRoute(location.pathname), [location.pathname]);
@@ -325,12 +327,14 @@ export const AdminPortal: React.FC = () => {
     return () => window.removeEventListener('smartcart:session-expired', handleExpiredEvent);
   }, []);
 
-  const fetchHealth = async () => {
+  const fetchHealth = async (fresh: boolean = false) => {
     try {
-      const data = await api.getSystemHealth().catch((e) => {
-        if (e?.statusCode === 401) throw e;
-        return api.checkHealth();
-      });
+      const data = authUser
+        ? await api.getSystemHealth(fresh).catch((e) => {
+            if (e?.statusCode === 401) throw e;
+            return api.checkHealth();
+          })
+        : await api.checkHealth();
       setHealthData(data);
       setBackendStatus('CONNECTED');
     } catch (err: any) {
@@ -347,10 +351,13 @@ export const AdminPortal: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchHealth();
-    const interval = setInterval(fetchHealth, 30000);
+    fetchHealth(false);
+    if (authUser) {
+      api.prefetchAdminWorkspace();
+    }
+    const interval = setInterval(() => fetchHealth(false), 30000);
     return () => clearInterval(interval);
-  }, []);
+  }, [authUser]);
 
   const toggleDarkMode = () => {
     const next = !darkMode;
@@ -362,10 +369,13 @@ export const AdminPortal: React.FC = () => {
     }
   };
 
-  const loadProductList = async () => {
-    setLoadingProducts(true);
+  const loadProductList = async (force: boolean = false) => {
+    const hasExisting = productList.length > 0 || Boolean(api.peekCache<Product[]>('/products')?.length);
+    if (!hasExisting) {
+      setLoadingProducts(true);
+    }
     try {
-      const prods = await api.getProducts();
+      const prods = await api.getProducts(undefined, undefined, force);
       setProductList(prods);
       return prods;
     } catch (e) {
@@ -381,7 +391,7 @@ export const AdminPortal: React.FC = () => {
       const productId = searchParams.get('productId');
       if (productId) {
         if (!targetProduct || targetProduct.id !== productId) {
-          loadProductList().then((prods) => {
+          loadProductList(false).then((prods) => {
             const found = prods.find((p) => p.id === productId);
             if (found) {
               setTargetProduct(found);
@@ -389,9 +399,7 @@ export const AdminPortal: React.FC = () => {
           });
         }
       } else {
-        if (productList.length === 0) {
-          loadProductList();
-        }
+        loadProductList(false);
       }
     }
   }, [authUser, location.pathname, searchParams]);
@@ -475,6 +483,8 @@ export const AdminPortal: React.FC = () => {
               return (
                 <button
                   key={item.id}
+                  onMouseEnter={() => api.prefetchAdminRoute(item.id)}
+                  onFocus={() => api.prefetchAdminRoute(item.id)}
                   onClick={() => {
                     CameraHelper.stopAllStreams();
                     if (item.id === 'SCAN_360' && !searchParams.get('productId')) {
@@ -525,6 +535,8 @@ export const AdminPortal: React.FC = () => {
 
         {/* Backend System Status Indicator Button */}
         <button
+          onMouseEnter={() => api.prefetchAdminRoute('SYSTEM')}
+          onFocus={() => api.prefetchAdminRoute('SYSTEM')}
           onClick={() => {
             CameraHelper.stopAllStreams();
             navigate('/admin/system');
@@ -671,7 +683,7 @@ export const AdminPortal: React.FC = () => {
               products={productList}
               loading={loadingProducts}
               onSelectProduct={handleStart360Scan}
-              onRefresh={loadProductList}
+              onRefresh={() => loadProductList(true)}
             />
           )
         )}
@@ -698,7 +710,7 @@ export const AdminPortal: React.FC = () => {
           <SystemDiagnosticsView
             health={healthData}
             status={backendStatus}
-            onRefresh={fetchHealth}
+            onRefresh={() => fetchHealth(true)}
             onSessionExpired={() => handleLogout('Session expired')}
           />
         )}
