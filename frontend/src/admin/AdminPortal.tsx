@@ -14,11 +14,10 @@ import { Guided360ScanView } from './Guided360ScanView';
 import { PreviewTestView } from './PreviewTestView';
 import { RecognitionLabView } from './RecognitionLabView';
 import { CartFleetView } from './CartFleetView';
-import { ModelManagerView } from './ModelManagerView';
+import { ModelDetailsView } from './ModelDetailsView';
 import { SystemDiagnosticsView } from './SystemDiagnosticsView';
 import { ReportsView } from './ReportsView';
 import { StaffRolesView } from './StaffRolesView';
-import { VerificationTraceView } from './VerificationTraceView';
 import { AdminLogin } from './AdminLogin';
 import { Product } from '../types';
 import { api } from '../services/api';
@@ -48,11 +47,10 @@ export const ADMIN_NAV_ITEMS: AdminNavItem[] = [
   { id: 'SCAN_360', label: '360° Vision Scan', path: '/admin/products/scan', icon: Camera, pageTitle: 'Guided 360° Vision Enrollment' },
   { id: 'PREVIEW_TEST', label: 'Recognition Preview', path: '/admin/preview-test', icon: Eye, pageTitle: 'AI Recognition Preview Test' },
   { id: 'RECOGNITION_LAB', label: 'Recognition Lab', path: '/admin/recognition-lab', icon: FlaskConical, pageTitle: 'AI Recognition Lab & Model Benchmark' },
-  { id: 'MODELS', label: 'AI Models & Stats', path: '/admin/models', icon: Cpu, pageTitle: 'AI Model & Embedding Health Registry' },
+  { id: 'MODEL_DETAILS', label: 'AI Model Details', path: '/admin/model-details', icon: Cpu, pageTitle: 'AI Model Details, Stats, Trace & Rules' },
   { id: 'SYSTEM', label: 'Settings & System', path: '/admin/system', icon: Activity, pageTitle: 'Backend System Diagnostics & Telemetry' },
   { id: 'REPORTS', label: 'Financial & Loss Reports', path: '/admin/reports', icon: BarChart3, pageTitle: 'Loss Prevention & Financial Telemetry Reports' },
   { id: 'CARTS_REGISTRY', label: 'Fleet & QR Sheet', path: '/admin/carts', icon: QrCode, pageTitle: 'Cart Fleet Registry & Pair QR Sheet' },
-  { id: 'TRACE', label: 'Trace & Rules', path: '/admin/trace', icon: Activity, pageTitle: 'Verification Trace & Rules Checklist' },
   { id: 'STAFF', label: 'Staff & Roles', path: '/admin/staff', icon: Users, pageTitle: 'Staff Directory & Role Assignments' },
 ];
 
@@ -65,11 +63,10 @@ export type AdminRouteKey =
   | 'SCAN_360'
   | 'PREVIEW_TEST'
   | 'RECOGNITION_LAB'
-  | 'MODELS'
+  | 'MODEL_DETAILS'
   | 'SYSTEM'
   | 'REPORTS'
   | 'CARTS_REGISTRY'
-  | 'TRACE'
   | 'STAFF'
   | 'NOT_FOUND';
 
@@ -83,11 +80,19 @@ export const matchAdminRoute = (pathname: string): AdminRouteKey => {
   if (normalized === '/admin/products/scan') return 'SCAN_360';
   if (normalized === '/admin/preview-test') return 'PREVIEW_TEST';
   if (normalized === '/admin/recognition-lab') return 'RECOGNITION_LAB';
-  if (normalized === '/admin/models') return 'MODELS';
+  if (
+    normalized === '/admin/model-details' ||
+    normalized === '/admin/model%20details' ||
+    normalized === '/admin/model details' ||
+    normalized === '/admin/models' ||
+    normalized === '/admin/trace' ||
+    normalized.startsWith('/admin/trace/')
+  ) {
+    return 'MODEL_DETAILS';
+  }
   if (normalized === '/admin/system') return 'SYSTEM';
   if (normalized === '/admin/reports') return 'REPORTS';
   if (normalized === '/admin/carts') return 'CARTS_REGISTRY';
-  if (normalized === '/admin/trace' || normalized.startsWith('/admin/trace/')) return 'TRACE';
   if (normalized === '/admin/staff') return 'STAFF';
   return 'NOT_FOUND';
 };
@@ -403,6 +408,14 @@ export const AdminPortal: React.FC = () => {
       navigate(destination);
       return;
     }
+    if (destination === 'MODELS') {
+      navigate('/admin/model-details');
+      return;
+    }
+    if (destination === 'TRACE') {
+      navigate('/admin/model-details?tab=trace');
+      return;
+    }
     const matched = ADMIN_NAV_ITEMS.find((n) => n.id === destination);
     if (matched) {
       navigate(matched.path);
@@ -456,6 +469,7 @@ export const AdminPortal: React.FC = () => {
               const isActive =
                 location.pathname === item.path ||
                 (item.path === '/admin/overview' && (location.pathname === '/admin' || location.pathname === '/admin/')) ||
+                (item.id === 'MODEL_DETAILS' && currentRouteKey === 'MODEL_DETAILS') ||
                 (item.path !== '/admin/overview' && location.pathname.startsWith(item.path));
 
               return (
@@ -671,7 +685,15 @@ export const AdminPortal: React.FC = () => {
           />
         )}
         {currentRouteKey === 'RECOGNITION_LAB' && <RecognitionLabView />}
-        {currentRouteKey === 'MODELS' && <ModelManagerView />}
+        {currentRouteKey === 'MODEL_DETAILS' && (
+          <ModelDetailsView
+            initialTab={
+              location.pathname.startsWith('/admin/trace') || searchParams.get('tab') === 'trace'
+                ? 'TRACE'
+                : 'MODELS'
+            }
+          />
+        )}
         {currentRouteKey === 'SYSTEM' && (
           <SystemDiagnosticsView
             health={healthData}
@@ -682,7 +704,6 @@ export const AdminPortal: React.FC = () => {
         )}
         {currentRouteKey === 'REPORTS' && <ReportsView />}
         {currentRouteKey === 'CARTS_REGISTRY' && <CartFleetView />}
-        {currentRouteKey === 'TRACE' && <VerificationTraceView />}
         {currentRouteKey === 'STAFF' && <StaffRolesView />}
         {currentRouteKey === 'NOT_FOUND' && (
           <AdminNotFound

@@ -27,11 +27,10 @@ def test_admin_portal_source_routes_exist():
         "/admin/products/scan",
         "/admin/preview-test",
         "/admin/recognition-lab",
-        "/admin/models",
+        "/admin/model-details",
         "/admin/system",
         "/admin/reports",
         "/admin/carts",
-        "/admin/trace",
         "/admin/staff",
     ]
 
@@ -58,11 +57,14 @@ def test_admin_route_matcher_logic():
         "/admin/products/scan": "SCAN_360",
         "/admin/preview-test": "PREVIEW_TEST",
         "/admin/recognition-lab": "RECOGNITION_LAB",
-        "/admin/models": "MODELS",
+        "/admin/model-details": "MODEL_DETAILS",
+        "/admin/model%20details": "MODEL_DETAILS",
+        "/admin/model details": "MODEL_DETAILS",
+        "/admin/models": "MODEL_DETAILS",
         "/admin/system": "SYSTEM",
         "/admin/reports": "REPORTS",
         "/admin/carts": "CARTS_REGISTRY",
-        "/admin/trace": "TRACE",
+        "/admin/trace": "MODEL_DETAILS",
         "/admin/staff": "STAFF",
     }
 
@@ -76,6 +78,9 @@ def test_admin_route_matcher_logic():
     assert match_route("/admin/products/scan") == "SCAN_360"
     assert match_route("/admin/preview-test") == "PREVIEW_TEST"
     assert match_route("/admin/recognition-lab") == "RECOGNITION_LAB"
+    assert match_route("/admin/model-details") == "MODEL_DETAILS"
+    assert match_route("/admin/models") == "MODEL_DETAILS"
+    assert match_route("/admin/trace") == "MODEL_DETAILS"
 
     # Negative / unknown matches must NEVER resolve to SCAN_360 or a working view
     unknown_routes = [
