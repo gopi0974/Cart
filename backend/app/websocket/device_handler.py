@@ -1233,8 +1233,12 @@ async def process_camera_frame(
         if not active_session.cart_empty_verified and active_items_count == 0:
             diff_val = 0.0
             if HAS_CV2 and tracker.ref_background is not None:
-                ref_res = cv2.resize(tracker.ref_background, (w_frame, h_frame))
-                diff_val = float(np.mean(cv2.absdiff(ref_res, img_bgr)) / 255.0)
+                ref_gray = cv2.cvtColor(cv2.resize(tracker.ref_background, (w_frame, h_frame)), cv2.COLOR_BGR2GRAY)
+                curr_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+                # Compensate for uniform phone/auto-exposure brightness shift across empty background
+                med_shift = int(np.clip(np.median(curr_gray.astype(np.int16) - ref_gray.astype(np.int16)), -35, 35))
+                curr_norm = np.clip(curr_gray.astype(np.int16) - med_shift, 0, 255).astype(np.uint8)
+                diff_val = float(np.mean(cv2.absdiff(ref_gray, curr_norm)) / 255.0)
 
             detected_empty_objs = object_detector.detect_all_objects(tracker.ref_background, img_bgr)
             is_empty, empty_msg, block_reason = CartStateMachine.evaluate_empty_start(
@@ -1264,6 +1268,21 @@ async def process_camera_frame(
                     "message": "Cart verified empty. Ready to scan items."
                 })
             else:
+                is_only_stabilizing = (
+                    block_reason == ScanBlockReason.CART_NOT_EMPTY
+                    and len(detected_empty_objs) == 0
+                    and diff_val <= CartStateMachine.EMPTY_DIFF_THRESHOLD
+                    and not hand_present
+                    and not face_present
+                    and duration_stable < CartStateMachine.EMPTY_STABLE_SECONDS
+                )
+                if is_only_stabilizing:
+                    await websocket.send_json({
+                        "type": "vision_status",
+                        "status": "STABILIZING",
+                        "message": empty_msg
+                    })
+                    return
                 if block_reason == ScanBlockReason.CART_NOT_EMPTY:
                     v_alert = CartStateMachine.record_violation(
                         db=db,

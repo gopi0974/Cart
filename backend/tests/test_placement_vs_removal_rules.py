@@ -547,3 +547,52 @@ async def test_swapping_verified_item_for_another_item_raises_both_remove_and_un
     assert rem_alert is not None
     assert add_alert is not None
     assert "Product Two" in add_alert.message
+
+
+@pytest.mark.anyio
+async def test_empty_cart_with_exposure_shift_or_stabilizing_does_not_raise_not_empty(db_session):
+    """Uniform lighting/exposure shift or <2s stabilization on an empty cart must not raise CART_NOT_EMPTY_AT_START."""
+    sess = CartSession(id=str(uuid.uuid4()), cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=False)
+    db_session.add(sess)
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.full((240, 320, 3), 100, dtype=np.uint8)
+    # Only 0.8s stable (< 2.0s EMPTY_STABLE_SECONDS) with +25 exposure shift on an empty cart
+    tracker.stable_start_time = time.time() - 0.8
+    tracker.stable_frame_count = 2
+
+    mock_ws = AsyncMock()
+    shifted_empty = np.full((240, 320, 3), 125, dtype=np.uint8)
+
+    await process_camera_frame(
+        db=db_session,
+        cart_id="cart-rules-1",
+        cart_number="CART-R1",
+        image_data=shifted_empty,
+        websocket=mock_ws,
+        hand_present=False,
+        face_present=False,
+        motion=False,
+    )
+
+    alert = db_session.query(Alert).filter(
+        Alert.session_id == sess.id,
+        Alert.violation_type == ViolationType.CART_NOT_EMPTY_AT_START.value,
+    ).first()
+    assert alert is None
+
+    # After >= 2.0s stable with same exposure shift, empty start must verify cleanly
+    tracker.stable_start_time = time.time() - 2.5
+    await process_camera_frame(
+        db=db_session,
+        cart_id="cart-rules-1",
+        cart_number="CART-R1",
+        image_data=shifted_empty,
+        websocket=mock_ws,
+        hand_present=False,
+        face_present=False,
+        motion=False,
+    )
+    db_session.refresh(sess)
+    assert sess.cart_empty_verified is True

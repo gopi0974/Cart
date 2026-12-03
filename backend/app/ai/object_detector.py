@@ -51,6 +51,11 @@ class ObjectDetector:
             gray_ref = cv2.GaussianBlur(gray_ref, (21, 21), 0)
             gray_curr = cv2.GaussianBlur(gray_curr, (21, 21), 0)
 
+            # Compensate for uniform ambient lighting / camera auto-exposure shifts
+            med_shift = int(np.clip(np.median(gray_curr.astype(np.int16) - gray_ref.astype(np.int16)), -35, 35))
+            if med_shift != 0:
+                gray_curr = np.clip(gray_curr.astype(np.int16) - med_shift, 0, 255).astype(np.uint8)
+
             diff = cv2.absdiff(gray_ref, gray_curr)
             _, thresh = cv2.threshold(diff, 28, 255, cv2.THRESH_BINARY)
             thresh = cv2.dilate(thresh, None, iterations=3)

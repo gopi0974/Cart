@@ -821,12 +821,6 @@ class SessionService:
             image_data = tracker.last_stable_frame
             ref_bg = tracker.ref_background
             hand_in_frame = tracker.hand_in_frame
-            if image_data is None:
-                return {
-                    "removed": False,
-                    "status": "REMOVING",
-                    "message": "Waiting for a steady cart camera frame to verify removal..."
-                }
 
         eval_res = verification_engine.evaluate_item_removal(
             db=db,
@@ -877,6 +871,14 @@ class SessionService:
                 "removed": False,
                 "status": "REMOVING",
                 "message": eval_res.get("message", "We see a hand in the cart. Please remove your hand so the camera can verify."),
+                "evidence_url": evidence_url
+            }
+
+        elif decision == "CAMERA_FEED_REQUIRED":
+            return {
+                "removed": False,
+                "status": "REMOVING",
+                "message": "Waiting for a steady cart camera frame to verify removal...",
                 "evidence_url": evidence_url
             }
 

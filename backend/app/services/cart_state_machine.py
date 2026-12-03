@@ -199,7 +199,7 @@ class CartStateMachine:
     """Core state machine implementing supermarket rules R1 through R10."""
 
     # Timing & spatial constants (thresholds are sourced from DB system_settings / settings)
-    EMPTY_DIFF_THRESHOLD = 0.05
+    EMPTY_DIFF_THRESHOLD = 0.12
     EMPTY_STABLE_SECONDS = 2.0
     PLACEMENT_STABLE_SECONDS = 0.5
     PENDING_REMINDER_SECONDS = 60.0
