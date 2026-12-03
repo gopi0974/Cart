@@ -1909,6 +1909,9 @@ async def handle_device_websocket(
                     if len(jpeg_bytes) > 200 * 1024:
                         await websocket.send_json({"type": "frame_error", "stage": current_stage, "message": "Frame exceeds 200 KB limit"})
                         continue
+                    if len(jpeg_bytes) < 4 or jpeg_bytes[0] != 0xFF or jpeg_bytes[1] != 0xD8:
+                        await websocket.send_json({"type": "frame_error", "stage": current_stage, "message": "Invalid JPEG binary payload"})
+                        continue
                     if active_frame_task and not active_frame_task.done():
                         import base64
                         preview_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")

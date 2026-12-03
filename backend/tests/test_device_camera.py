@@ -324,6 +324,38 @@ def test_device_reference_frame_replaces_old_and_resets_empty_verified():
     finally:
         db.close()
 
+
+def test_device_binary_jpeg_preview_and_invalid_rejected():
+    """ESP32-CAM binary JPEG frames update live preview cleanly while corrupt non-JPEG bytes return frame_error."""
+    from io import BytesIO
+    from PIL import Image
+
+    img = Image.new("RGB", (160, 120), color=(90, 150, 210))
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    valid_jpeg_bytes = buf.getvalue()
+
+    client = TestClient(app)
+    with client.websocket_connect("/ws/device") as ws:
+        ws.send_text(json.dumps({"type": "auth", "token": RAW_DEVICE_TOKEN}))
+        auth_ack = json.loads(ws.receive_text())
+        assert auth_ack["type"] == "auth_ok"
+
+        # 1. Corrupt non-JPEG binary bytes must return frame_error and not populate preview
+        ws.send_bytes(b"NOT_A_JPEG_FRAME")
+        err_msg = json.loads(ws.receive_text())
+        assert err_msg["type"] == "frame_error"
+        assert get_latest_frame("cart-003-test-id") is None
+
+        # 2. Valid ESP32 binary JPEG bytes populate data URL preview for admin portal
+        ws.send_bytes(valid_jpeg_bytes)
+        ack = json.loads(ws.receive_text())
+        assert ack["type"] in ("frame_ack", "vision_status")
+
+        latest = get_latest_frame("cart-003-test-id")
+        assert latest is not None
+        assert latest["data"].startswith("data:image/jpeg;base64,")
+
 def test_device_oversized_frame_rejected():
     """Frame exceeding 200 KB limit must be rejected with frame_error."""
     client = TestClient(app)
