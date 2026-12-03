@@ -91,7 +91,7 @@ class ObjectDetector:
             gray_curr = cv2.GaussianBlur(gray_curr, (21, 21), 0)
 
             # Compensate for uniform ambient lighting / camera auto-exposure shifts
-            med_shift = int(np.clip(np.median(gray_curr.astype(np.int16) - gray_ref.astype(np.int16)), -35, 35))
+            med_shift = int(np.clip(np.median(gray_curr.astype(np.int16) - gray_ref.astype(np.int16)), -60, 60))
             if med_shift != 0:
                 gray_curr = np.clip(gray_curr.astype(np.int16) - med_shift, 0, 255).astype(np.uint8)
 
@@ -106,6 +106,10 @@ class ObjectDetector:
                     x, y, w, h = cv2.boundingRect(cnt)
                     # Reject thin 1D camera-edge/noise slivers that cannot hold a real product crop
                     if w < 18 or h < 18:
+                        continue
+                    # Reject diffuse low-contrast shadow/exposure ripples left behind after item removal
+                    roi_diff = diff[y : y + h, x : x + w]
+                    if roi_diff.size > 0 and (int(np.max(roi_diff)) < 38 or float(np.mean(roi_diff)) < 10.0):
                         continue
                     valid_boxes.append((x, y, x + w, y + h))
 

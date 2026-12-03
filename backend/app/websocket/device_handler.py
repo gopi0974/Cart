@@ -595,7 +595,85 @@ def _run_sync_judgement(
                         "status": "REMOVED"
                     })
 
-        # 5. R8: Automatic clearance when cart view matches scanned list
+        # 5. R8: Automatic clearance per condition + full match
+        def _resolve_alert_and_broadcast(ov: Alert, reason: str):
+            ov.status = "RESOLVED"
+            ov.resolved_at = datetime.utcnow()
+            ov.resolution_notes = reason
+            broadcasts.append({
+                "channel": "cart",
+                "event": "ALERT_CLEARED",
+                "data": {
+                    "alert_id": ov.id,
+                    "alert_type": ov.alert_type,
+                    "violation_type": ov.violation_type,
+                    "message": reason,
+                }
+            })
+            broadcasts.append({
+                "channel": "admin",
+                "event": "ALERT_RESOLVED",
+                "data": {
+                    "alert_id": ov.id,
+                    "cart_id": cart_id,
+                    "status": "RESOLVED",
+                    "reason": reason,
+                }
+            })
+
+        # 5a. If NO unmatched objects exist in the cart, any open UNSCANNED_ITEM / UNSCANNED_ADD warning MUST clear immediately
+        #     (even if another item is PENDING placement or missing). Also remove any placeholder WARNING_UNSCANNED items.
+        if not full_match.unmatched_objects:
+            unscanned_alerts = (
+                db.query(Alert)
+                .filter(
+                    Alert.session_id == active_session.id,
+                    Alert.status == "OPEN",
+                    (
+                        Alert.violation_type.in_([
+                            ViolationType.UNSCANNED_ADD.value,
+                            ViolationType.CART_NOT_EMPTY_AT_START.value,
+                        ])
+                        | Alert.alert_type.in_(["UNSCANNED_ITEM", "UNSCANNED_ADD", "CART_NOT_EMPTY_AT_START"])
+                    ),
+                )
+                .all()
+            )
+            placeholder_unscanned = (
+                db.query(CartItem)
+                .filter(
+                    CartItem.session_id == active_session.id,
+                    CartItem.status == "WARNING_UNSCANNED",
+                )
+                .all()
+            )
+            if unscanned_alerts or placeholder_unscanned:
+                for ov in unscanned_alerts:
+                    _resolve_alert_and_broadcast(ov, "Auto-cleared: unscanned item removed from cart.")
+                for pi in placeholder_unscanned:
+                    db.delete(pi)
+                db.commit()
+
+        # 5b. If ALL verified items are present in cart, clear open UNAUTHORIZED_REMOVE alerts
+        if not full_match.unmatched_items:
+            removal_alerts = (
+                db.query(Alert)
+                .filter(
+                    Alert.session_id == active_session.id,
+                    Alert.status == "OPEN",
+                    or_(
+                        Alert.violation_type == ViolationType.UNAUTHORIZED_REMOVE.value,
+                        Alert.alert_type.in_(["UNAUTHORIZED_REMOVE", "REMOVAL_WITHOUT_RESCAN"]),
+                    ),
+                )
+                .all()
+            )
+            if removal_alerts:
+                for ov in removal_alerts:
+                    _resolve_alert_and_broadcast(ov, "Auto-cleared: item returned to cart.")
+                db.commit()
+
+        # 5c. Full match auto-clearance for any remaining mismatch / staff-check / violation alerts
         if not full_match.unmatched_items and not full_match.unmatched_objects and not has_pending:
             open_violations = (
                 db.query(Alert)
@@ -607,42 +685,27 @@ def _run_sync_judgement(
                             ViolationType.UNSCANNED_ADD.value,
                             ViolationType.UNAUTHORIZED_REMOVE.value,
                             ViolationType.WRONG_ITEM_PLACED.value,
+                            ViolationType.WRONG_ITEM_REMOVED.value,
                             ViolationType.CART_NOT_EMPTY_AT_START.value,
                         ])
                         | Alert.alert_type.in_([
                             "NEEDS_STAFF_CHECK",
                             "UNAUTHORIZED_REMOVE",
+                            "REMOVAL_WITHOUT_RESCAN",
                             "UNSCANNED_ITEM",
+                            "UNSCANNED_ADD",
+                            "WRONG_ITEM_PLACED",
+                            "WRONG_ITEM_REMOVED",
+                            "CART_NOT_EMPTY_AT_START",
                         ])
                     ),
                 )
                 .all()
             )
-            for ov in open_violations:
-                ov.status = "RESOLVED"
-                ov.resolved_at = datetime.utcnow()
-                ov.resolution_notes = "Auto-cleared: cart items match scanned list over stable frame"
+            if open_violations:
+                for ov in open_violations:
+                    _resolve_alert_and_broadcast(ov, "Auto-cleared: cart items match scanned list over stable frame")
                 db.commit()
-                broadcasts.append({
-                    "channel": "cart",
-                    "event": "ALERT_CLEARED",
-                    "data": {
-                        "alert_id": ov.id,
-                        "alert_type": ov.alert_type,
-                        "violation_type": ov.violation_type,
-                        "message": "Cart items match your scanned list."
-                    }
-                })
-                broadcasts.append({
-                    "channel": "admin",
-                    "event": "ALERT_RESOLVED",
-                    "data": {
-                        "alert_id": ov.id,
-                        "cart_id": cart_id,
-                        "status": "RESOLVED",
-                        "reason": "Auto-cleared: cart items match scanned list"
-                    }
-                })
 
         # 6. Handle Unmatched Objects (Add Events - R3 & R4.a)
         if full_match.unmatched_objects:
@@ -1506,17 +1569,26 @@ async def process_camera_frame(
             except Exception:
                 frame_changed_from_judged = True
 
+        has_open_alerts = (
+            db.query(Alert.id)
+            .filter(Alert.session_id == active_session.id, Alert.status == "OPEN")
+            .first()
+            is not None
+        )
+
         # Evaluation eligibility rules (R4):
         # Full match is executed immediately when:
         # A) PENDING item exists (wait for steady placement)
         # B) REMOVING item exists (confirm departure)
-        # C) Hand was inside cart and left (R4 hand-activity marker)
-        # D) Visual change occurred vs last judged frame (catches item removal/placement without waiting)
-        # E) Physical motion occurred since last judgement
-        # F) Fallback periodic match check every 4.0s
+        # C) Open warning alert exists (verify clearance immediately once item is removed/fixed)
+        # D) Hand was inside cart and left (R4 hand-activity marker)
+        # E) Visual change occurred vs last judged frame (catches item removal/placement without waiting)
+        # F) Physical motion occurred since last judgement
+        # G) Fallback periodic match check every 4.0s
         should_evaluate = (
             has_pending or
             has_removing or
+            has_open_alerts or
             tracker.hand_activity_marker or
             frame_changed_from_judged or
             (tracker.last_motion_time > tracker.last_judged_time) or

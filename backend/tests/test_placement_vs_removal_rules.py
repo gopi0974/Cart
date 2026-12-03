@@ -760,3 +760,78 @@ async def test_pending_item_picks_best_matching_region_and_clears_warning_reason
         Alert.status == "OPEN",
     ).first()
     assert extra_alert is not None
+
+
+@pytest.mark.anyio
+async def test_removing_unscanned_item_clears_warning_even_with_missing_or_pending_item(db_session):
+    """Removing an unscanned item must clear UNSCANNED_ADD alerts and WARNING_UNSCANNED placeholders immediately."""
+    sess = CartSession(
+        id="sess-clear-unscanned",
+        cart_id="cart-rules-1",
+        status="ACTIVE",
+        cart_empty_verified=True,
+    )
+    db_session.add(sess)
+    db_session.flush()
+
+    # Existing missing verified item + placeholder WARNING_UNSCANNED + open UNSCANNED_ADD alert
+    verified = CartItem(
+        id="itm-pen-missing",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="VERIFIED",
+        crop_embedding=json.dumps([0.8] * 512),
+        bounding_box=json.dumps({"x": 0.2, "y": 0.2, "width": 0.2, "height": 0.2}),
+    )
+    placeholder = CartItem(
+        id="itm-placeholder-unscanned",
+        session_id=sess.id,
+        product_id="prod-2",
+        quantity=1,
+        unit_price=30.0,
+        status="WARNING_UNSCANNED",
+        warning_reason="UNSCANNED",
+    )
+    unscanned_alert = Alert(
+        id="alt-unscanned-1",
+        cart_id="cart-rules-1",
+        session_id=sess.id,
+        alert_type="UNSCANNED_ITEM",
+        violation_type=ViolationType.UNSCANNED_ADD.value,
+        severity="HIGH",
+        message="Unscanned item placed in cart: GUM",
+        status="OPEN",
+    )
+    db_session.add_all([verified, placeholder, unscanned_alert])
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    empty_bg = np.full((240, 320, 3), 210, dtype=np.uint8)
+    # Simulate faint residual exposure/shadow (< 38 max diff) after removing the unscanned item
+    shadow_empty = empty_bg.copy()
+    shadow_empty[60:140, 100:180] = 180  # 30-level faint shadow (< 38 max diff, 210 - 180 = 30)
+
+    tracker.ref_background = empty_bg
+    tracker.last_judged_frame = shadow_empty.copy()  # Even if frame matches, open alert triggers evaluation
+    tracker.last_judged_time = time.time() - 0.2
+    tracker.stable_start_time = time.time() - 1.0
+    tracker.stable_frame_count = 3
+
+    mock_ws = AsyncMock()
+    await process_camera_frame(
+        db=db_session,
+        cart_id="cart-rules-1",
+        cart_number="CART-R1",
+        image_data=shadow_empty,
+        websocket=mock_ws,
+        hand_present=False,
+        face_present=False,
+        motion=False,
+    )
+
+    db_session.refresh(unscanned_alert)
+    assert unscanned_alert.status == "RESOLVED"
+    remaining_placeholder = db_session.query(CartItem).filter(CartItem.id == "itm-placeholder-unscanned").first()
+    assert remaining_placeholder is None
