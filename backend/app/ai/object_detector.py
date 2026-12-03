@@ -26,6 +26,45 @@ class ObjectDetector:
     def __init__(self):
         pass
 
+    @staticmethod
+    def _merge_nearby_boxes(
+        boxes: list[Tuple[int, int, int, int]],
+        gap_px: int = 12,
+    ) -> list[Tuple[int, int, int, int]]:
+        """Merge overlapping or closely adjacent contours belonging to the same physical product."""
+        if len(boxes) <= 1:
+            return boxes
+        merged = list(boxes)
+        changed = True
+        while changed:
+            changed = False
+            next_boxes: list[Tuple[int, int, int, int]] = []
+            used = [False] * len(merged)
+            for i in range(len(merged)):
+                if used[i]:
+                    continue
+                ax1, ay1, ax2, ay2 = merged[i]
+                for j in range(i + 1, len(merged)):
+                    if used[j]:
+                        continue
+                    bx1, by1, bx2, by2 = merged[j]
+                    if (
+                        ax1 - gap_px <= bx2
+                        and ax2 + gap_px >= bx1
+                        and ay1 - gap_px <= by2
+                        and ay2 + gap_px >= by1
+                    ):
+                        ax1 = min(ax1, bx1)
+                        ay1 = min(ay1, by1)
+                        ax2 = max(ax2, bx2)
+                        ay2 = max(ay2, by2)
+                        used[j] = True
+                        changed = True
+                next_boxes.append((ax1, ay1, ax2, ay2))
+                used[i] = True
+            merged = next_boxes
+        return merged
+
     def detect_all_objects(
         self,
         ref_bgr: Optional[np.ndarray],
@@ -65,9 +104,12 @@ class ObjectDetector:
             for cnt in contours:
                 if cv2.contourArea(cnt) > min_area:
                     x, y, w, h = cv2.boundingRect(cnt)
+                    # Reject thin 1D camera-edge/noise slivers that cannot hold a real product crop
+                    if w < 18 or h < 18:
+                        continue
                     valid_boxes.append((x, y, x + w, y + h))
 
-            return valid_boxes
+            return self._merge_nearby_boxes(valid_boxes, gap_px=12)
         except Exception as e:
             logger.warning(f"Error detecting all objects: {e}")
             return []

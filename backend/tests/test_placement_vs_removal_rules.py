@@ -672,3 +672,91 @@ async def test_idle_frame_skips_redundant_clip_and_thin_removal_triggers_immedia
         Alert.status == "OPEN",
     ).first()
     assert alert is not None
+
+
+def test_detector_filters_thin_slivers_and_merges_adjacent_fragments():
+    """Detector ignores thin border slivers and merges closely adjacent fragments of one item without merging separate items."""
+    from app.ai.object_detector import object_detector
+
+    ref = np.full((240, 320, 3), 210, dtype=np.uint8)
+    curr = ref.copy()
+    # Thin 1D edge sliver (width 6 px, height 220 px)
+    curr[10:230, 2:8] = (20, 20, 20)
+    # One item split into two fragments ~4px apart on left side
+    curr[60:110, 40:80] = (15, 100, 180)
+    curr[114:160, 40:80] = (15, 100, 180)
+    # Second well-separated item on right side
+    curr[60:140, 220:280] = (180, 40, 40)
+
+    boxes = object_detector.detect_all_objects(ref, curr)
+    assert len(boxes) == 2
+    for (x1, y1, x2, y2) in boxes:
+        assert (x2 - x1) >= 18 and (y2 - y1) >= 18
+
+
+@pytest.mark.anyio
+async def test_pending_item_picks_best_matching_region_and_clears_warning_reason(db_session):
+    """When multiple unmatched boxes exist, pending item selects the best-matching region and clears warning_reason."""
+    sess = CartSession(
+        id="sess-best-region",
+        cart_id="cart-rules-1",
+        status="ACTIVE",
+        cart_empty_verified=True,
+    )
+    db_session.add(sess)
+    db_session.flush()
+
+    pending = CartItem(
+        id="itm-reposition-clear",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="WARNING",
+        warning_reason="REPOSITION",
+    )
+    db_session.add(pending)
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracker.stable_start_time = time.time() - 1.0
+    tracker.stable_frame_count = 3
+
+    mock_ws = AsyncMock()
+    frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+    vec_other = [0.1] * 512
+    vec_match = [0.9] * 512
+
+    def fake_nearest(db, qvec, top_k=5):
+        if qvec[0] > 0.5:
+            return [{"barcode": "111111", "product_name": "Product One", "similarity": 0.93}]
+        return [{"barcode": "222222", "product_name": "Product Two", "similarity": 0.89}]
+
+    with (
+        patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[(10, 10, 70, 70), (140, 80, 240, 180)]),
+        patch("app.ai.feature_extractor.feature_extractor.get_embedding", side_effect=[vec_other, vec_match]),
+        patch("app.ai.vector_store.VectorStoreMatcher.find_nearest_product", side_effect=fake_nearest),
+        patch("app.ai.vector_store.VectorStoreMatcher.verify_claimed_barcode", return_value=(False, 0.0)),
+        patch("app.ai.object_detector.object_detector.save_evidence_snapshot", return_value="evidence/ok.jpg"),
+    ):
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=frame,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+
+    db_session.refresh(pending)
+    assert pending.status == "VERIFIED"
+    assert pending.warning_reason is None
+    extra_alert = db_session.query(Alert).filter(
+        Alert.session_id == sess.id,
+        Alert.violation_type == ViolationType.UNSCANNED_ADD.value,
+        Alert.status == "OPEN",
+    ).first()
+    assert extra_alert is not None

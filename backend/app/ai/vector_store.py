@@ -136,7 +136,11 @@ class VectorStoreMatcher:
                         if emb.product_id in seen_products:
                             continue
                         seen_products.add(emb.product_id)
-                        prod = db.query(Product).filter(Product.id == emb.product_id).first()
+                        prod = db.query(Product).filter(
+                            Product.id == emb.product_id,
+                            Product.is_active.is_(True),
+                            Product.is_deleted.is_(False),
+                        ).first()
                         if prod:
                             # pgvector cosine_distance = 1 - cosine_similarity
                             sim = max(0.0, min(1.0, 1.0 - float(dist)))
@@ -174,8 +178,14 @@ class VectorStoreMatcher:
                         if pid in seen:
                             continue
                         seen.add(pid)
-                        prod = db.query(Product).filter(Product.id == pid).first()
-                        prod_name = prod.name if prod else f"Product {bcode}"
+                        prod = db.query(Product).filter(
+                            Product.id == pid,
+                            Product.is_active.is_(True),
+                            Product.is_deleted.is_(False),
+                        ).first()
+                        if not prod:
+                            continue
+                        prod_name = prod.name
                         results.append({
                             "product_id": pid,
                             "product_name": prod_name,
@@ -215,7 +225,11 @@ class VectorStoreMatcher:
                 continue
             seen_products.add(emb.product_id)
 
-            prod = db.query(Product).filter(Product.id == emb.product_id).first()
+            prod = db.query(Product).filter(
+                Product.id == emb.product_id,
+                Product.is_active.is_(True),
+                Product.is_deleted.is_(False),
+            ).first()
             if prod:
                 results.append({
                     "product_id": prod.id,

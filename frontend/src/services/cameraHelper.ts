@@ -168,10 +168,11 @@ export class CameraHelper {
       }
     }
 
-    // 5. Check videoWidth after 3000ms
+    // 5. Check videoWidth after 3000ms (only if stream is still live & attached)
     const checkTimeout = options?.checkTimeoutMs ?? 3000;
     setTimeout(() => {
-      if (video.srcObject === stream) {
+      const tracksLive = stream.getVideoTracks().some((t) => t.readyState === 'live');
+      if (tracksLive && video.srcObject === stream) {
         if (video.videoWidth === 0 || video.videoHeight === 0) {
           console.error(
             `[CameraHelper] Camera is on but videoWidth is 0 after ${checkTimeout}ms. readyState: ${video.readyState}, networkState: ${video.networkState}`

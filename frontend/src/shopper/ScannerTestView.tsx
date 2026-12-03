@@ -168,24 +168,6 @@ export const ScannerTestView: React.FC = () => {
       setZoomCaps(zCaps);
       if (zCaps) setZoomLevel(zCaps.current);
 
-      // Configure ZXing
-      const hints = new Map<DecodeHintType, any>();
-      hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-        BarcodeFormat.EAN_13,
-        BarcodeFormat.EAN_8,
-        BarcodeFormat.UPC_A,
-        BarcodeFormat.UPC_E,
-        BarcodeFormat.CODE_128,
-        BarcodeFormat.CODE_39,
-        BarcodeFormat.ITF,
-        BarcodeFormat.QR_CODE,
-      ]);
-      hints.set(DecodeHintType.TRY_HARDER, true);
-
-      const reader = new BrowserMultiFormatReader(hints, {
-        delayBetweenScanAttempts: 100,
-      });
-
       // Optional Native BarcodeDetector
       let nativeDetector: any = null;
       if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
@@ -200,17 +182,40 @@ export const ScannerTestView: React.FC = () => {
         } catch {}
       }
 
+      // Configure ZXing (back off when native detector handles frames)
+      const hints = new Map<DecodeHintType, any>();
+      hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+        BarcodeFormat.EAN_13,
+        BarcodeFormat.EAN_8,
+        BarcodeFormat.UPC_A,
+        BarcodeFormat.UPC_E,
+        BarcodeFormat.CODE_128,
+        BarcodeFormat.CODE_39,
+        BarcodeFormat.ITF,
+        BarcodeFormat.QR_CODE,
+      ]);
+      hints.set(DecodeHintType.TRY_HARDER, true);
+
+      const reader = new BrowserMultiFormatReader(hints, {
+        delayBetweenScanAttempts: nativeDetector ? 220 : 120,
+      });
+
       let nativeInterval: any = null;
+      let detectInFlight = false;
       if (nativeDetector && videoRef.current) {
         nativeInterval = setInterval(async () => {
-          if (isStoppingRef.current || !videoRef.current || videoRef.current.readyState < 2) return;
+          if (detectInFlight || isStoppingRef.current || !videoRef.current || videoRef.current.readyState < 2) return;
+          detectInFlight = true;
           try {
             const detected = await nativeDetector.detect(videoRef.current);
             if (detected && detected.length > 0 && detected[0].rawValue) {
               handleDecodedCandidate(detected[0].rawValue, detected[0].format?.toUpperCase() || 'NATIVE');
             }
           } catch {}
-        }, 120);
+          finally {
+            detectInFlight = false;
+          }
+        }, 140);
       }
 
       // Start ZXing

@@ -369,11 +369,15 @@ def _run_sync_judgement(
                 width=round((x2 - x1) / w_frame, 4),
                 height=round((y2 - y1) / h_frame, 4)
             )
-            crop_pil = object_detector.crop_object(img_bgr, dbox)
-            preprocessed_crop = preprocess_product_image_for_embedding(crop_pil)
-            reg_emb = feature_extractor.get_embedding(preprocessed_crop)
-            # Free cropped memory immediately to minimize peak RSS
-            del crop_pil, preprocessed_crop
+            try:
+                crop_pil = object_detector.crop_object(img_bgr, dbox)
+                preprocessed_crop = preprocess_product_image_for_embedding(crop_pil)
+                reg_emb = feature_extractor.get_embedding(preprocessed_crop)
+                # Free cropped memory immediately to minimize peak RSS
+                del crop_pil, preprocessed_crop
+            except Exception as emb_err:
+                logger.warning(f"[{cart_number}] Skipping region {dbox} embedding extraction error: {emb_err}")
+                continue
             detected_regions.append(DetectedRegion(
                 region_id=f"reg_{idx}_{int(now * 1000)}",
                 bounding_box=norm_box,
@@ -644,20 +648,44 @@ def _run_sync_judgement(
         if full_match.unmatched_objects:
             if pending_item:
                 target_barcode = pending_item.product.barcode
-                target_region = full_match.unmatched_objects[0]
+                best_region = full_match.unmatched_objects[0]
+                best_scanned_score = -1.0
+                best_runner_up_score = 0.0
+                best_runner_up_name = None
+                region_nearest_cache: Dict[int, list] = {}
 
-                nearest_prods = VectorStoreMatcher.find_nearest_product(db, target_region.embedding, top_k=3)
-                scanned_score = 0.0
-                runner_up_score = 0.0
-                runner_up_name = None
+                for cand_region in full_match.unmatched_objects:
+                    nearest_prods = VectorStoreMatcher.find_nearest_product(db, cand_region.embedding, top_k=5)
+                    region_nearest_cache[id(cand_region)] = nearest_prods
+                    cand_scanned = 0.0
+                    cand_runner_up = 0.0
+                    cand_runner_name = None
+                    found_in_nearest = False
+                    for cand in nearest_prods:
+                        if cand.get("barcode") == target_barcode:
+                            found_in_nearest = True
+                            cand_scanned = max(cand_scanned, float(cand.get("similarity", 0.0)))
+                        else:
+                            if float(cand.get("similarity", 0.0)) > cand_runner_up:
+                                cand_runner_up = float(cand.get("similarity", 0.0))
+                                cand_runner_name = cand.get("product_name")
+                    # Exact claimed-barcode lookup only when top_k=5 missed the scanned barcode
+                    if not found_in_nearest:
+                        _, sim_exact = VectorStoreMatcher.verify_claimed_barcode(
+                            db, target_barcode, cand_region.embedding
+                        )
+                        cand_scanned = max(cand_scanned, float(sim_exact))
+                    if cand_scanned > best_scanned_score:
+                        best_scanned_score = cand_scanned
+                        best_runner_up_score = cand_runner_up
+                        best_runner_up_name = cand_runner_name
+                        best_region = cand_region
 
-                for cand in nearest_prods:
-                    if cand.get("barcode") == target_barcode:
-                        scanned_score = max(scanned_score, float(cand.get("similarity", 0.0)))
-                    else:
-                        if float(cand.get("similarity", 0.0)) > runner_up_score:
-                            runner_up_score = float(cand.get("similarity", 0.0))
-                            runner_up_name = cand.get("product_name")
+                target_region = best_region
+                other_unmatched_regions = [r for r in full_match.unmatched_objects if r is not target_region]
+                scanned_score = max(0.0, best_scanned_score)
+                runner_up_score = best_runner_up_score
+                runner_up_name = best_runner_up_name
 
                 outcome, reason_text, margin = CartStateMachine.evaluate_placement(
                     scanned_product_score=scanned_score,
@@ -692,6 +720,7 @@ def _run_sync_judgement(
                         crop_path=evidence_url
                     )
                     pending_item.status = "VERIFIED"
+                    pending_item.warning_reason = None
                     pending_item.verified_at = datetime.utcnow()
                     pending_item.confidence_score = scanned_score
                     pending_item.verification_evidence_url = evidence_url
@@ -712,9 +741,20 @@ def _run_sync_judgement(
                             "channel": "cart",
                             "event": "ALERT_CLEARED",
                             "data": {
+                                "alert_id": al.id,
                                 "alert_type": al.alert_type,
                                 "item_id": pending_item.id,
                                 "message": f"Alert cleared: item verified as '{pending_item.product.name}'."
+                            }
+                        })
+                        broadcasts.append({
+                            "channel": "admin",
+                            "event": "ALERT_RESOLVED",
+                            "data": {
+                                "alert_id": al.id,
+                                "cart_id": cart_id,
+                                "status": "RESOLVED",
+                                "reason": f"Auto-cleared: item verified as '{pending_item.product.name}'"
                             }
                         })
                     db.commit()
@@ -890,8 +930,8 @@ def _run_sync_judgement(
                 }
 
                 # If extra unmatched objects were also placed alongside the single scanned item, flag UNSCANNED_ADD
-                if len(full_match.unmatched_objects) > 1:
-                    extra_region = full_match.unmatched_objects[1]
+                if other_unmatched_regions:
+                    extra_region = other_unmatched_regions[0]
                     eb = extra_region.bounding_box
                     extra_box = (
                         int(eb.x * w_frame),
@@ -904,7 +944,9 @@ def _run_sync_judgement(
                         box=extra_box,
                         status="UNSCANNED_ADD",
                     )
-                    nearest_extra = VectorStoreMatcher.find_nearest_product(db, extra_region.embedding, top_k=1)
+                    nearest_extra = region_nearest_cache.get(id(extra_region))
+                    if nearest_extra is None:
+                        nearest_extra = VectorStoreMatcher.find_nearest_product(db, extra_region.embedding, top_k=1)
                     extra_name = nearest_extra[0]["product_name"] if nearest_extra else "Unscanned item"
                     u_extra = CartStateMachine.record_violation(
                         db=db,

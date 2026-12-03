@@ -62,6 +62,16 @@ export const BarcodeScannerModal: React.FC<Props> = ({
   // 8-second tip timer
   const tipTimerRef = useRef<any>(null);
 
+  // Keep latest callbacks in refs so parent re-renders never tear down and restart the camera stream
+  const onBarcodeDetectedRef = useRef(onBarcodeDetected);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onBarcodeDetectedRef.current = onBarcodeDetected;
+  }, [onBarcodeDetected]);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   // Process a raw decoded candidate from ZXing or native BarcodeDetector
   const handleRawCandidate = useCallback(async (candidate: string, formatName: string = '1D/2D Barcode') => {
     if (!candidate || isStoppingRef.current) return;
@@ -105,20 +115,23 @@ export const BarcodeScannerModal: React.FC<Props> = ({
 
       // Submit barcode to active cart
       try {
-        await onBarcodeDetected(cleanCode);
+        await onBarcodeDetectedRef.current(cleanCode);
         setTimeout(() => {
-          onClose();
-        }, 400);
+          onCloseRef.current();
+        }, 350);
       } catch (err: any) {
-        // If product lookup or rescan failed, show error in modal and resume scanning
+        // Allow immediate retry after API/lookup warning without waiting 2s
+        lastAcceptedCodeRef.current = null;
         setStatus('ERROR');
         setErrorMessage(err?.message || `Error with barcode ${cleanCode}`);
         setTimeout(() => {
-          setStatus('SCANNING');
+          if (!isStoppingRef.current) {
+            setStatus('SCANNING');
+          }
         }, 3200);
       }
     }
-  }, [onBarcodeDetected, onClose]);
+  }, []);
 
   // Start real camera and ZXing reader
   const startRealCamera = useCallback(async () => {
@@ -172,25 +185,7 @@ export const BarcodeScannerModal: React.FC<Props> = ({
       setZoomCaps(zCaps);
       if (zCaps) setZoomLevel(zCaps.current);
 
-      // 3. Configure ZXing Multi-Format Reader with all required retail formats
-      const hints = new Map<DecodeHintType, any>();
-      hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-        BarcodeFormat.EAN_13,
-        BarcodeFormat.EAN_8,
-        BarcodeFormat.UPC_A,
-        BarcodeFormat.UPC_E,
-        BarcodeFormat.CODE_128,
-        BarcodeFormat.CODE_39,
-        BarcodeFormat.ITF,
-        BarcodeFormat.QR_CODE,
-      ]);
-      hints.set(DecodeHintType.TRY_HARDER, true);
-
-      const reader = new BrowserMultiFormatReader(hints, {
-        delayBetweenScanAttempts: 100, // ~10 scans per second
-      });
-
-      // 4. Optional speedup: Native BarcodeDetector if available
+      // 3. Optional speedup: Native BarcodeDetector if available
       let nativeDetector: any = null;
       if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
         try {
@@ -205,18 +200,41 @@ export const BarcodeScannerModal: React.FC<Props> = ({
         }
       }
 
-      // Native detection ticker (runs alongside ZXing)
+      // 4. Configure ZXing Multi-Format Reader (back off frequency when native hardware detector runs)
+      const hints = new Map<DecodeHintType, any>();
+      hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+        BarcodeFormat.EAN_13,
+        BarcodeFormat.EAN_8,
+        BarcodeFormat.UPC_A,
+        BarcodeFormat.UPC_E,
+        BarcodeFormat.CODE_128,
+        BarcodeFormat.CODE_39,
+        BarcodeFormat.ITF,
+        BarcodeFormat.QR_CODE,
+      ]);
+      hints.set(DecodeHintType.TRY_HARDER, true);
+
+      const reader = new BrowserMultiFormatReader(hints, {
+        delayBetweenScanAttempts: nativeDetector ? 220 : 120,
+      });
+
+      // Native detection ticker with non-overlapping in-flight guard so camera focus stays smooth
       let nativeInterval: any = null;
+      let detectInFlight = false;
       if (nativeDetector && videoRef.current) {
         nativeInterval = setInterval(async () => {
-          if (isStoppingRef.current || !videoRef.current || videoRef.current.readyState < 2) return;
+          if (detectInFlight || isStoppingRef.current || !videoRef.current || videoRef.current.readyState < 2) return;
+          detectInFlight = true;
           try {
             const barcodes = await nativeDetector.detect(videoRef.current);
             if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
               handleRawCandidate(barcodes[0].rawValue, barcodes[0].format?.toUpperCase() || 'NATIVE');
             }
           } catch {}
-        }, 120);
+          finally {
+            detectInFlight = false;
+          }
+        }, 140);
       }
 
       // 5. Start ZXing continuous video stream decoding ONLY after video is ready
@@ -306,7 +324,7 @@ export const BarcodeScannerModal: React.FC<Props> = ({
     }
   }, [startRealCamera]);
 
-  // Modal open/close lifecycle
+  // Modal open/close lifecycle (only re-runs when isOpen changes so camera stays locked & stable)
   useEffect(() => {
     if (isOpen) {
       initiateScannerWorkflow();
@@ -316,7 +334,8 @@ export const BarcodeScannerModal: React.FC<Props> = ({
     return () => {
       stopScanner();
     };
-  }, [isOpen, initiateScannerWorkflow, stopScanner]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   // Toggle Hardware Flashlight / Torch
   const handleToggleTorch = async () => {
