@@ -489,3 +489,61 @@ def test_session_details_signs_supabase_evidence_urls_for_removal_warning(db_ses
     assert warn["evidence_url"] == "https://signed.example.com/curr_frame.jpg"
     assert warn["current_evidence"] == "https://signed.example.com/curr_frame.jpg"
     assert warn["last_known_image"] == "https://signed.example.com/last_known.jpg"
+
+
+@pytest.mark.anyio
+async def test_swapping_verified_item_for_another_item_raises_both_remove_and_unscanned_warnings(db_session):
+    """Removing a VERIFIED item and placing another item (even within 10s grace) must raise UNAUTHORIZED_REMOVE and UNSCANNED_ADD."""
+    sess = CartSession(id=str(uuid.uuid4()), cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=True)
+    db_session.add(sess)
+    # Stored snapshot for Product One
+    emb1 = [1.0] + [0.0] * 511
+    # Swapped object has moderate cosine sim (0.68 >= 0.65) to emb1, but strongly matches Product Two (0.95)
+    emb2 = [0.68, 0.7332] + [0.0] * 510
+    verified = CartItem(
+        id="itm-swap-1",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="VERIFIED",
+        crop_embedding=json.dumps(emb1),
+        bounding_box=json.dumps({"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2}),
+    )
+    db_session.add(verified)
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracker.stable_start_time = time.time() - 1.0
+    tracker.stable_frame_count = 3
+    tracker.last_scanned_time = time.time() - 2.0  # within 10s grace period
+
+    mock_ws = AsyncMock()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    with (
+        patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[(20, 20, 120, 120)]),
+        patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=emb2),
+        patch(
+            "app.ai.vector_store.VectorStoreMatcher.find_nearest_product",
+            return_value=[{"barcode": "222222", "product_name": "Product Two", "similarity": 0.95}],
+        ),
+        patch("app.ai.object_detector.object_detector.save_evidence_snapshot", return_value="evidence/swap.jpg"),
+    ):
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=frame,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+
+    rem_alert = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.UNAUTHORIZED_REMOVE.value).first()
+    add_alert = db_session.query(Alert).filter(Alert.session_id == sess.id, Alert.violation_type == ViolationType.UNSCANNED_ADD.value).first()
+    assert rem_alert is not None
+    assert add_alert is not None
+    assert "Product Two" in add_alert.message

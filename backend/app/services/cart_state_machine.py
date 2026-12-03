@@ -201,7 +201,7 @@ class CartStateMachine:
     # Timing & spatial constants (thresholds are sourced from DB system_settings / settings)
     EMPTY_DIFF_THRESHOLD = 0.05
     EMPTY_STABLE_SECONDS = 2.0
-    PLACEMENT_STABLE_SECONDS = 1.0
+    PLACEMENT_STABLE_SECONDS = 0.5
     PENDING_REMINDER_SECONDS = 60.0
     MOTION_WARNING_SECONDS = 20.0
     MOTION_ESCALATE_SECONDS = 60.0

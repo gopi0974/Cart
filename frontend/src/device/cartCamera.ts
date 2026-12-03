@@ -84,11 +84,11 @@ export class CartCameraManager {
   private readonly targetWidth = 640;
   private readonly targetHeight = 480;
   private readonly jpegQuality = 0.70;
-  private readonly frameIntervalMs = 300; // ~3.3 FPS during motion
-  private readonly keepAliveIntervalMs = 1500; // 1.5s steady preview/keep-alive frame when idle
+  private readonly frameIntervalMs = 250; // ~4 FPS during motion
+  private readonly keepAliveIntervalMs = 800; // 0.8s steady preview/keep-alive frame when idle
   private readonly motionThreshold = 22; // Pixel difference sensitivity
   private readonly motionPixelRatio = 0.025; // 2.5% of pixels changed to trigger motion
-  private readonly motionCooldownMs = 1200; // Cooldown after movement ceases
+  private readonly motionCooldownMs = 450; // Fast settle after movement ceases
 
   constructor(config: CartCameraConfig) {
     this.config = config;
@@ -419,9 +419,10 @@ export class CartCameraManager {
           } else if (this.isMotion && (now - this.lastMotionTime > this.motionCooldownMs)) {
             this.isMotion = false;
             this.config.onMotionChange(false, 0);
-            this.config.onLog('Motion ceased. Pausing active stream (10s keep-alive continues).', 'info');
+            this.config.onLog('Motion ceased. Sending steady frame for verification.', 'info');
             if (this.ws?.readyState === WebSocket.OPEN) {
               this.ws.send(JSON.stringify({ type: 'motion', state: 'stop' }));
+              this.sendFramePayload(false);
             }
           }
         }

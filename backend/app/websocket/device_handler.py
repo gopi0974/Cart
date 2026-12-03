@@ -300,6 +300,29 @@ def _run_sync_judgement(
             threshold_low=th_low
         )
 
+        # Reject swapped pairs where a different catalog product clearly beats the stored item snapshot
+        if not has_pending and not full_match.requires_staff_check and full_match.matched_pairs:
+            kept_pairs = []
+            for stored_snap, det_reg, sim in full_match.matched_pairs:
+                swapped = False
+                if sim < th_high:
+                    nearest_swap = VectorStoreMatcher.find_nearest_product(db, det_reg.embedding, top_k=2)
+                    for cand in nearest_swap:
+                        c_sim = float(cand.get("similarity", 0.0))
+                        if (
+                            cand.get("barcode") != stored_snap.barcode
+                            and c_sim >= th_low
+                            and (c_sim - sim) >= min_margin
+                        ):
+                            swapped = True
+                            break
+                if swapped:
+                    full_match.unmatched_items.append(stored_snap)
+                    full_match.unmatched_objects.append(det_reg)
+                else:
+                    kept_pairs.append((stored_snap, det_reg, sim))
+            full_match.matched_pairs = kept_pairs
+
         for stored_snap, det_reg, sim in full_match.matched_pairs:
             for itm in verified_items:
                 if itm.id == stored_snap.item_id:
@@ -826,8 +849,8 @@ def _run_sync_judgement(
                     })
 
             else:
-                # No pending item: grace check
-                if time_since_scan < grace_period:
+                # No pending item: grace check (never suppress when a verified item also disappeared / swapped)
+                if time_since_scan < grace_period and not full_match.unmatched_items:
                     websocket_messages.append({
                         "type": "vision_status",
                         "status": "AWAITING_PLACEMENT",
