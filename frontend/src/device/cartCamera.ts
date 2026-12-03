@@ -85,7 +85,7 @@ export class CartCameraManager {
   private readonly targetHeight = 480;
   private readonly jpegQuality = 0.70;
   private readonly frameIntervalMs = 300; // ~3.3 FPS during motion
-  private readonly keepAliveIntervalMs = 10000; // 10s keep-alive frame
+  private readonly keepAliveIntervalMs = 1500; // 1.5s steady preview/keep-alive frame when idle
   private readonly motionThreshold = 22; // Pixel difference sensitivity
   private readonly motionPixelRatio = 0.025; // 2.5% of pixels changed to trigger motion
   private readonly motionCooldownMs = 1200; // Cooldown after movement ceases

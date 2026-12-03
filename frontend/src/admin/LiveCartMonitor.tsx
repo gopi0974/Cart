@@ -36,19 +36,23 @@ export const LiveCartMonitor: React.FC = () => {
       return;
     }
     let mounted = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const loadFrame = async () => {
       try {
         const res = await api.getCartCameraPreview(selectedCart.id);
         if (mounted) setLivePreview(res);
       } catch (e) {
         console.error('Failed to load live camera preview:', e);
+      } finally {
+        if (mounted) {
+          timer = setTimeout(loadFrame, 700);
+        }
       }
     };
     loadFrame();
-    const timer = setInterval(loadFrame, 1500);
     return () => {
       mounted = false;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
     };
   }, [selectedCart, modalTab]);
 

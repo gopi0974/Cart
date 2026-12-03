@@ -154,12 +154,18 @@ export const CartFleetView: React.FC = () => {
       }
     };
 
-    loadPreview();
-    const interval = setInterval(loadPreview, 1500);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      await loadPreview();
+      if (isMounted) {
+        timer = setTimeout(poll, 700);
+      }
+    };
+    poll();
 
     return () => {
       isMounted = false;
-      clearInterval(interval);
+      if (timer) clearTimeout(timer);
     };
   }, [testingCameraCart]);
 
