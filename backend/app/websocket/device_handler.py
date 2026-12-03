@@ -5,7 +5,7 @@ import hashlib
 import logging
 from datetime import datetime
 import numpy as np
-from typing import Optional, Any, Dict
+from typing import Optional, Any, Dict, Tuple
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import or_, and_
 from sqlalchemy.orm import Session
@@ -75,6 +75,20 @@ def load_persisted_cart_reference(cart_id: str, reference_image_path: Optional[s
     return None
 
 
+def delete_persisted_cart_reference(cart_id: str, reference_image_path: Optional[str] = None) -> bool:
+    """Remove any old persisted empty-cart reference image from private smartcart-evidence bucket."""
+    deleted = False
+    try:
+        from app.services.storage_service import storage_service
+        default_uri = f"supabase://{storage_service.evidence_bucket}/cart_references/{cart_id}/reference.jpg"
+        for ref_uri in {u for u in (reference_image_path, default_uri) if u}:
+            if storage_service.delete_object(ref_uri):
+                deleted = True
+    except Exception as e:
+        logger.warning(f"Failed to delete old persisted cart reference for {cart_id}: {e}")
+    return deleted
+
+
 def save_persisted_cart_reference(cart_id: str, img_bgr: np.ndarray) -> Optional[str]:
     """Upload empty-cart reference image to private smartcart-evidence bucket (path per cart)."""
     if img_bgr is None or not HAS_CV2:
@@ -89,6 +103,83 @@ def save_persisted_cart_reference(cart_id: str, img_bgr: np.ndarray) -> Optional
     except Exception as e:
         logger.warning(f"Failed to persist cart reference for {cart_id}: {e}")
         return None
+
+
+def apply_new_cart_reference(
+    db: Session,
+    cart: Cart,
+    img_bgr: np.ndarray,
+    *,
+    require_storage: bool = False,
+    resolved_by_user_id: Optional[str] = None,
+    resolution_note: str = "Empty-cart reference captured.",
+) -> Tuple[Optional[str], Optional[CartSession], bool]:
+    """
+    Replace a cart's empty reference image:
+    1. Delete any previous persisted reference image so old baseline frames cannot linger.
+    2. Persist the new empty reference image (unless storage is unavailable and not required).
+    3. Clear stale stabilization state and re-arm empty-cart check (R1) if active session has 0 items.
+    Returns (new_ref_uri, active_session, storage_ok).
+    """
+    tracker = get_tracker(cart.id)
+    old_ref_path = getattr(cart, "reference_image_path", None)
+
+    delete_persisted_cart_reference(cart.id, old_ref_path)
+    tracker.ref_background = None
+    cart.reference_image_path = None
+
+    ref_uri = save_persisted_cart_reference(cart.id, img_bgr)
+    if require_storage and not ref_uri:
+        return None, None, False
+
+    tracker.ref_background = img_bgr.copy()
+    tracker.last_stable_frame = None
+    tracker.last_judged_frame = None
+    tracker.stable_start_time = 0.0
+    tracker.stable_frame_count = 0
+    tracker.hand_left_time = 0.0
+    tracker.hand_activity_marker = False
+    tracker.hand_in_frame = False
+    tracker.face_seen_start_time = 0.0
+
+    cart.reference_image_path = ref_uri
+
+    active_sess = db.query(CartSession).filter(
+        CartSession.cart_id == cart.id,
+        CartSession.status == "ACTIVE"
+    ).first()
+    cart.status = "ACTIVE" if active_sess else "IDLE"
+
+    if active_sess:
+        active_items_count = db.query(CartItem).filter(
+            CartItem.session_id == active_sess.id,
+            CartItem.status != "REMOVED"
+        ).count()
+        if active_items_count == 0:
+            active_sess.cart_empty_verified = False
+            stale_empty_alerts = db.query(Alert).filter(
+                Alert.session_id == active_sess.id,
+                Alert.violation_type == ViolationType.CART_NOT_EMPTY_AT_START.value,
+                Alert.status == "OPEN"
+            ).all()
+            for al in stale_empty_alerts:
+                al.status = "RESOLVED"
+                al.resolved_by = resolved_by_user_id
+                al.resolved_at = datetime.utcnow()
+                al.resolution_notes = "Superseded by newly captured empty-cart reference."
+
+    open_ref_alerts = db.query(Alert).filter(
+        Alert.cart_id == cart.id,
+        Alert.alert_type == "NEEDS_REFERENCE",
+        Alert.status == "OPEN"
+    ).all()
+    for al in open_ref_alerts:
+        al.status = "RESOLVED"
+        al.resolved_by = resolved_by_user_id
+        al.resolved_at = datetime.utcnow()
+        al.resolution_notes = resolution_note
+
+    return ref_uri, active_sess, True
 
 
 def reload_cart_references_on_startup(db: Session) -> int:
@@ -126,6 +217,7 @@ class CartVisionTracker:
         self.face_seen_start_time: float = 0.0
         self.ref_background: Optional[np.ndarray] = load_persisted_cart_reference(cart_id)
         self.last_stable_frame: Optional[np.ndarray] = None
+        self.last_judged_frame: Optional[np.ndarray] = None
         self.recent_traces: list = []
 
     def add_trace(self, trace: dict):
@@ -1123,6 +1215,10 @@ async def process_camera_frame(
         if hand_present:
             tracker.hand_activity_marker = True
             tracker.hand_in_frame = True
+        else:
+            if tracker.hand_in_frame:
+                tracker.hand_left_time = now
+            tracker.hand_in_frame = False
 
         if motion:
             if tracker.motion_start_time == 0.0:
@@ -1347,24 +1443,42 @@ async def process_camera_frame(
         ).order_by(CartItem.scanned_at.desc()).first()
 
         has_pending = pending_item is not None
+        has_removing = any(i.status == "REMOVING" for i in verified_items)
         tracker.has_pending_items = has_pending
         if pending_item:
             tracker.last_pending_item_id = pending_item.id
             tracker.last_pending_barcode = pending_item.product.barcode
 
+        # Fast visual change check against last judged frame so steady idle frames do not saturate CPU/semaphore,
+        # while any added or removed object (even thin items like pens) triggers judgement immediately.
+        frame_changed_from_judged = True
+        if HAS_CV2 and tracker.last_judged_frame is not None:
+            try:
+                prev_small = cv2.cvtColor(cv2.resize(tracker.last_judged_frame, (64, 48)), cv2.COLOR_BGR2GRAY)
+                curr_small = cv2.cvtColor(cv2.resize(img_bgr, (64, 48)), cv2.COLOR_BGR2GRAY)
+                med_j = int(np.clip(np.median(curr_small.astype(np.int16) - prev_small.astype(np.int16)), -35, 35))
+                curr_j_norm = np.clip(curr_small.astype(np.int16) - med_j, 0, 255).astype(np.uint8)
+                abs_d = cv2.absdiff(prev_small, curr_j_norm)
+                pixel_change_ratio = float(np.mean(abs_d > 18))
+                frame_changed_from_judged = pixel_change_ratio > 0.008
+            except Exception:
+                frame_changed_from_judged = True
+
         # Evaluation eligibility rules (R4):
-        # Full match is executed when:
+        # Full match is executed immediately when:
         # A) PENDING item exists (wait for steady placement)
         # B) REMOVING item exists (confirm departure)
         # C) Hand was inside cart and left (R4 hand-activity marker)
-        # D) Physical motion occurred since last judgement
-        # E) Periodic match check every 2.0s
+        # D) Visual change occurred vs last judged frame (catches item removal/placement without waiting)
+        # E) Physical motion occurred since last judgement
+        # F) Fallback periodic match check every 4.0s
         should_evaluate = (
             has_pending or
-            len(verified_items) > 0 or
+            has_removing or
             tracker.hand_activity_marker or
+            frame_changed_from_judged or
             (tracker.last_motion_time > tracker.last_judged_time) or
-            (now - tracker.last_judged_time) >= 2.0
+            (now - tracker.last_judged_time) >= 4.0
         )
 
         if not should_evaluate:
@@ -1418,6 +1532,9 @@ async def process_camera_frame(
                 )
         finally:
             cart_judging_active.discard(cart_id)
+
+        if judgement_res.get("status") == "SUCCESS":
+            tracker.last_judged_frame = img_bgr.copy()
 
         # Dispatch broadcasts
         for bc in judgement_res.get("broadcasts", []):
@@ -1712,12 +1829,48 @@ async def handle_device_websocket(
 
                         if is_reference and frame_data:
                             current_stage = "reference_frame_save"
+                            cart_status_after = None
                             try:
                                 img_bgr, _ = verification_engine._decode_to_cv2(frame_data)
-                                tracker = get_tracker(cart_id)
-                                tracker.ref_background = img_bgr.copy()
-                            except Exception:
-                                pass
+                                cart_row = db.query(Cart).filter(Cart.id == cart_id).first() if db else None
+                                if cart_row is not None:
+                                    _, _, _ = apply_new_cart_reference(
+                                        db,
+                                        cart_row,
+                                        img_bgr,
+                                        require_storage=False,
+                                        resolution_note="Empty-cart reference captured from cart device.",
+                                    )
+                                    db.commit()
+                                    cart_status_after = cart_row.status
+                                else:
+                                    tracker = get_tracker(cart_id)
+                                    delete_persisted_cart_reference(cart_id)
+                                    tracker.ref_background = img_bgr.copy()
+                                    tracker.last_stable_frame = None
+                                    tracker.last_judged_frame = None
+                                    tracker.stable_start_time = 0.0
+                                    tracker.stable_frame_count = 0
+                                    tracker.hand_left_time = 0.0
+                                    tracker.hand_activity_marker = False
+                                    tracker.hand_in_frame = False
+                                    tracker.face_seen_start_time = 0.0
+                            except Exception as e:
+                                logger.warning(f"[{cart_number}] Could not decode/persist reference frame: {e}")
+
+                            if cart_status_after is not None:
+                                await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
+                                    "cart_id": cart_id,
+                                    "cart_number": cart_number,
+                                    "status": cart_status_after,
+                                    "camera_status": "ONLINE",
+                                })
+                                await ws_manager.broadcast_to_cart(cart_id, "CART_REFERENCE_CAPTURED", {
+                                    "cart_id": cart_id,
+                                    "status": cart_status_after,
+                                    "message": "New empty-cart reference captured. Verifying empty cart..."
+                                })
+
                             await websocket.send_json({
                                 "type": "reference_ack",
                                 "status": "REFERENCE_SAVED",

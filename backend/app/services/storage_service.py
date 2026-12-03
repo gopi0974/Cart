@@ -1,6 +1,7 @@
 import os
 import io
 import logging
+import threading
 from typing import Optional
 import httpx
 from PIL import Image
@@ -24,6 +25,18 @@ class StorageService:
         self.bucket = settings.SUPABASE_STORAGE_BUCKET or "smartcart-360-scans"
         self.local_dir = settings.UPLOADS_DIR / "scan_frames"
         self.local_dir.mkdir(parents=True, exist_ok=True)
+        self._http_lock = threading.Lock()
+        self._http_client: Optional[httpx.Client] = None
+
+    def _get_http_client(self) -> httpx.Client:
+        """Lazily initialize a persistent keep-alive HTTP client so uploads avoid repeated TLS handshakes."""
+        with self._http_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(
+                    timeout=6.0,
+                    limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+                )
+            return self._http_client
 
     @property
     def is_supabase_configured(self) -> bool:
@@ -276,11 +289,11 @@ class StorageService:
             "x-upsert": "true",
         }
         try:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.post(upload_url, content=data, headers=headers)
-                if resp.status_code in (200, 201):
-                    return f"supabase://{target_bucket}/{object_path}"
-                logger.warning(f"Supabase upload_bytes ({target_bucket}/{object_path}) returned HTTP {resp.status_code}")
+            client = self._get_http_client()
+            resp = client.post(upload_url, content=data, headers=headers)
+            if resp.status_code in (200, 201):
+                return f"supabase://{target_bucket}/{object_path}"
+            logger.warning(f"Supabase upload_bytes ({target_bucket}/{object_path}) returned HTTP {resp.status_code}")
         except Exception as e:
             logger.warning(f"Supabase upload_bytes failed: {sanitize_secrets(e)}")
         return None

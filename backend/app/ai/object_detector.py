@@ -168,7 +168,18 @@ class ObjectDetector:
             if cropped_product.size == 0:
                 cropped_product = np.zeros((120, 120, 3), dtype=np.uint8)
 
-            ok, buf = cv2.imencode(".jpg", cropped_product, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            # Downscale oversized crops so alert evidence uploads quickly without losing clarity
+            ch, cw = cropped_product.shape[:2]
+            max_dim = max(ch, cw)
+            if max_dim > 480:
+                scale = 480.0 / max_dim
+                cropped_product = cv2.resize(
+                    cropped_product,
+                    (max(1, int(cw * scale)), max(1, int(ch * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+
+            ok, buf = cv2.imencode(".jpg", cropped_product, [cv2.IMWRITE_JPEG_QUALITY, 75])
             if ok:
                 jpeg_bytes = buf.tobytes()
         else:
@@ -185,8 +196,10 @@ class ObjectDetector:
             else:
                 pw, ph = pil_img.size
                 pil_crop = pil_img.crop((int(pw * 0.2), int(ph * 0.2), int(pw * 0.8), int(ph * 0.8)))
+            if max(pil_crop.size) > 480:
+                pil_crop.thumbnail((480, 480))
             buf_io = io.BytesIO()
-            pil_crop.save(buf_io, "JPEG", quality=85)
+            pil_crop.save(buf_io, "JPEG", quality=75)
             jpeg_bytes = buf_io.getvalue()
 
         if not jpeg_bytes:

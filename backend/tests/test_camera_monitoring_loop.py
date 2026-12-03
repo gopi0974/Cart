@@ -578,3 +578,121 @@ async def test_explicit_staff_capture_reference_rejects_non_empty_and_reloads_on
         reloaded = reload_cart_references_on_startup(db_session)
         assert reloaded == 1
         assert get_tracker(cart.id).ref_background is not None
+
+
+@pytest.mark.anyio
+async def test_recapture_reference_removes_old_and_enables_empty_check(db_session):
+    """Capturing a new empty reference replaces/deletes the old one, clears stale state, and re-arms empty-cart checks."""
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from app.api.v1.admin import capture_cart_reference, CaptureReferenceRequest
+    from app.models.user import User
+
+    cart = db_session.query(Cart).filter(Cart.id == "cart-loop-01").first()
+    old_uri = f"supabase://smartcart-evidence/cart_references/{cart.id}/old_reference.jpg"
+    cart.reference_image_path = old_uri
+    cart.status = "ACTIVE"
+
+    staff = User(
+        id="staff-ref-recap",
+        email="staff.recap@smartcart.internal",
+        password_hash="x",
+        full_name="Staff",
+        role="ADMIN",
+        is_active=True,
+    )
+    db_session.add(staff)
+
+    cart_sess = CartSession(
+        id=str(uuid.uuid4()),
+        cart_id=cart.id,
+        status="ACTIVE",
+        cart_empty_verified=True,
+    )
+    db_session.add(cart_sess)
+    db_session.commit()
+
+    # Old reference has black background + bright block; new empty view is uniform light gray
+    tracker = get_tracker(cart.id)
+    old_ref = np.zeros((120, 160, 3), dtype=np.uint8)
+    old_ref[20:100, 30:130] = (255, 255, 255)
+    tracker.ref_background = old_ref
+    tracker.last_stable_frame = old_ref.copy()
+    tracker.hand_in_frame = True
+
+    mock_ws = AsyncMock()
+    new_empty_np = np.full((120, 160, 3), 200, dtype=np.uint8)
+
+    # Clear hand_in_frame via a live frame with hand_present=False (previously stayed stuck True forever)
+    await process_camera_frame(
+        db=db_session,
+        cart_id=cart.id,
+        cart_number=cart.cart_number,
+        image_data=new_empty_np,
+        websocket=mock_ws,
+        hand_present=False,
+        motion=False,
+    )
+    assert tracker.hand_in_frame is False
+
+    img = Image.new("RGB", (160, 120), color=(200, 200, 200))
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    new_data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    stored_bytes = {old_uri: b"old-bytes"}
+    deleted_refs = []
+
+    def fake_delete(object_ref):
+        deleted_refs.append(object_ref)
+        return stored_bytes.pop(object_ref, None) is not None
+
+    def fake_upload(object_path, data, content_type="image/jpeg", bucket=None):
+        uri = f"supabase://smartcart-evidence/{object_path}"
+        stored_bytes[uri] = data
+        return uri
+
+    with patch("app.services.storage_service.storage_service.delete_object", side_effect=fake_delete), \
+         patch("app.services.storage_service.storage_service.upload_bytes", side_effect=fake_upload):
+        res = await capture_cart_reference(
+            cart_id=cart.id,
+            req=CaptureReferenceRequest(image_data_url=new_data_url),
+            db=db_session,
+            current_user=staff,
+        )
+
+    assert res["status"] == "SUCCESS"
+    assert old_uri in deleted_refs
+    assert old_uri not in stored_bytes
+    assert res["reference_image_path"] == f"supabase://smartcart-evidence/cart_references/{cart.id}/reference.jpg"
+    assert tracker.last_stable_frame is None
+
+    db_session.refresh(cart_sess)
+    assert cart_sess.cart_empty_verified is False
+
+    # Now place an object inside the cart against the NEW reference -> empty-cart error must trigger
+    tracker.stable_start_time = time.time() - 3.0
+    tracker.stable_frame_count = 5
+    non_empty_frame = np.full((120, 160, 3), 200, dtype=np.uint8)
+    non_empty_frame[30:90, 40:120] = (15, 20, 190)
+
+    mock_ws.reset_mock()
+    await process_camera_frame(
+        db=db_session,
+        cart_id=cart.id,
+        cart_number=cart.cart_number,
+        image_data=non_empty_frame,
+        websocket=mock_ws,
+        hand_present=False,
+        motion=False,
+    )
+
+    alert = db_session.query(Alert).filter(
+        Alert.session_id == cart_sess.id,
+        Alert.violation_type == ViolationType.CART_NOT_EMPTY_AT_START.value,
+        Alert.status == "OPEN",
+    ).first()
+    assert alert is not None
+    sent_msgs = [c.args[0] for c in mock_ws.send_json.call_args_list]
+    assert any(m.get("status") == "CART_NOT_EMPTY" for m in sent_msgs)

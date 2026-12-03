@@ -437,12 +437,12 @@ async def capture_cart_reference(
 ):
     """
     Explicit staff capture of an empty-cart reference image (Admin and Manager only).
-    Refuses if objects, a hand, or a face are detected.
-    Stores the reference image in private bucket smartcart-evidence (path per cart).
+    Allows replacing any existing empty-cart reference (removes the old reference image first
+    so the new baseline is not rejected against the old frame) and resets empty-cart verification
+    so R1 checks immediately run against the newly captured reference.
     """
-    from app.websocket.device_handler import get_tracker, save_persisted_cart_reference
+    from app.websocket.device_handler import get_tracker, apply_new_cart_reference
     from app.ai.verification_engine import verification_engine
-    from app.ai.object_detector import object_detector
     from app.services.device_watchdog import get_latest_frame
 
     cart = db.query(Cart).filter((Cart.id == cart_id) | (Cart.cart_number == cart_id.upper())).first()
@@ -458,14 +458,18 @@ async def capture_cart_reference(
             detail="Cannot capture empty-cart reference: hand or face detected in cart view."
         )
 
+    if req_obj.objects_present:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot capture empty-cart reference: objects detected inside the cart."
+        )
+
     img_bgr = None
     if req_obj.image_data_url:
         try:
             img_bgr, _ = verification_engine._decode_to_cv2(req_obj.image_data_url)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid image payload: {e}")
-    elif tracker.last_stable_frame is not None:
-        img_bgr = tracker.last_stable_frame.copy()
     else:
         latest = get_latest_frame(cart.id)
         if latest and latest.get("data"):
@@ -473,6 +477,8 @@ async def capture_cart_reference(
                 img_bgr, _ = verification_engine._decode_to_cv2(latest["data"])
             except Exception:
                 img_bgr = None
+        if img_bgr is None and tracker.last_stable_frame is not None:
+            img_bgr = tracker.last_stable_frame.copy()
 
     if img_bgr is None:
         raise HTTPException(
@@ -480,39 +486,20 @@ async def capture_cart_reference(
             detail="No camera frame available to capture reference. Ensure cart camera is streaming."
         )
 
-    detected_objs = object_detector.detect_all_objects(tracker.ref_background, img_bgr) if tracker.ref_background is not None else []
-    if req_obj.objects_present or len(detected_objs) > 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot capture empty-cart reference: objects detected inside the cart."
-        )
-
-    ref_uri = save_persisted_cart_reference(cart.id, img_bgr)
-    if not ref_uri:
+    ref_uri, _, storage_ok = apply_new_cart_reference(
+        db=db,
+        cart=cart,
+        img_bgr=img_bgr,
+        require_storage=True,
+        resolved_by_user_id=current_user.id,
+        resolution_note="Empty-cart reference captured explicitly by staff.",
+    )
+    if not storage_ok or not ref_uri:
+        db.rollback()
         raise HTTPException(
             status_code=503,
             detail="Storage unavailable: could not persist empty-cart reference to smartcart-evidence bucket."
         )
-
-    tracker.ref_background = img_bgr.copy()
-    cart.reference_image_path = ref_uri
-
-    active_sess = db.query(CartSession).filter(
-        CartSession.cart_id == cart.id,
-        CartSession.status == "ACTIVE"
-    ).first()
-    cart.status = "ACTIVE" if active_sess else "IDLE"
-
-    open_ref_alerts = db.query(Alert).filter(
-        Alert.cart_id == cart.id,
-        Alert.alert_type == "NEEDS_REFERENCE",
-        Alert.status == "OPEN"
-    ).all()
-    for al in open_ref_alerts:
-        al.status = "RESOLVED"
-        al.resolved_by = current_user.id
-        al.resolved_at = datetime.utcnow()
-        al.resolution_notes = "Empty-cart reference captured explicitly by staff."
 
     db.add(AuditLog(
         user_id=current_user.id,
@@ -538,11 +525,12 @@ async def capture_cart_reference(
     await ws_manager.broadcast_to_cart(cart.id, "CART_REFERENCE_CAPTURED", {
         "cart_id": cart.id,
         "status": cart.status,
-        "message": "Cart is ready."
+        "message": "New empty-cart reference captured. Verifying empty cart..."
     })
 
     return {
         "status": "SUCCESS",
+        "message": f"Empty-cart reference captured for {cart.cart_number} (old reference replaced).",
         "cart_id": cart.id,
         "cart_number": cart.cart_number,
         "cart_status": cart.status,

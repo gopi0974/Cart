@@ -596,3 +596,79 @@ async def test_empty_cart_with_exposure_shift_or_stabilizing_does_not_raise_not_
     )
     db_session.refresh(sess)
     assert sess.cart_empty_verified is True
+
+
+@pytest.mark.anyio
+async def test_idle_frame_skips_redundant_clip_and_thin_removal_triggers_immediately(db_session):
+    """Unchanged idle frames skip heavy CLIP matching; removing even a small/thin item triggers judgement immediately."""
+    sess = CartSession(
+        id="sess-fast-removal",
+        cart_id="cart-rules-1",
+        status="ACTIVE",
+        cart_empty_verified=True,
+    )
+    db_session.add(sess)
+    db_session.flush()
+
+    item = CartItem(
+        id="item-pen-verified",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="VERIFIED",
+        crop_embedding=json.dumps([1.0] * 512),
+        bounding_box=json.dumps({"x": 0.35, "y": 0.35, "width": 0.2, "height": 0.1}),
+    )
+    db_session.add(item)
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    empty_bg = np.full((240, 320, 3), 210, dtype=np.uint8)
+    with_pen = empty_bg.copy()
+    with_pen[90:115, 100:220] = (20, 110, 40)  # thin pen-like strip (~3.9% pixels)
+
+    tracker.ref_background = empty_bg
+    tracker.last_judged_frame = with_pen.copy()
+    tracker.last_judged_time = time.time() - 0.5
+    tracker.stable_start_time = time.time() - 1.0
+    tracker.stable_frame_count = 3
+
+    mock_ws = AsyncMock()
+
+    # 1. Identical idle frame within 4s -> must skip heavy judgement (zero CLIP calls)
+    with patch("app.ai.feature_extractor.feature_extractor.get_embedding") as mock_emb:
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=with_pen,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+        assert mock_emb.call_count == 0
+
+    # 2. Pen removed -> small visual delta vs last_judged_frame triggers immediate UNAUTHORIZED_REMOVE alert
+    mock_ws.reset_mock()
+    tracker.stable_start_time = time.time() - 0.3
+    tracker.stable_frame_count = 2
+    with patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[]):
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=empty_bg,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+
+    alert = db_session.query(Alert).filter(
+        Alert.session_id == sess.id,
+        Alert.violation_type == ViolationType.UNAUTHORIZED_REMOVE.value,
+        Alert.status == "OPEN",
+    ).first()
+    assert alert is not None

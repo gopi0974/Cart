@@ -69,88 +69,129 @@ export const ActiveCartView: React.FC<Props> = ({ session: initialSession, onDis
     return () => clearInterval(timer);
   }, [session.items]);
 
-  // Fallback: refetch session every 5s while any warning or staff-check is open
+  // Fallback: poll every 2.5s while active items, empty check, or warnings exist so UI stays responsive even if WS blips
   useEffect(() => {
-    const hasWarnings = (session.active_warnings && session.active_warnings.length > 0) ||
-      session.items?.some((i) => i.status === 'NEEDS_STAFF_CHECK' || i.status === 'WARNING' || i.status === 'WARNING_MISMATCH');
-    if (!hasWarnings) return;
+    const hasActivityOrWarnings =
+      !session.cart_empty_verified ||
+      (session.items && session.items.length > 0) ||
+      (session.active_warnings && session.active_warnings.length > 0);
+    if (!hasActivityOrWarnings) return;
     const timer = setInterval(() => {
       refreshSession();
-    }, 5000);
+    }, 2500);
     return () => clearInterval(timer);
-  }, [session.active_warnings, session.items]);
+  }, [session.cart_empty_verified, session.active_warnings, session.items]);
 
-  // Sync state & connect to Cart WebSocket (authenticated with shopper session token)
+  // Sync state & connect to Cart WebSocket (with keep-alive ping + auto-reconnect)
   useEffect(() => {
     let ws: WebSocket | null = null;
     let unregisterWs: (() => void) | null = null;
-    const sessionToken = session.session_token || (typeof window !== 'undefined' ? localStorage.getItem('smartcart_session_token') : null);
-    const tokenQuery = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
-    try {
-      ws = new WebSocket(`${getWsBaseUrl()}/ws/cart/${session.cart_id}${tokenQuery}`);
-      unregisterWs = wsRegistry.register(ws);
-      ws.onopen = () => {
-        refreshSession();
-      };
-      ws.onmessage = (event) => {
-        try {
-          const payload = JSON.parse(event.data);
-          const { event: evtType } = payload;
+    let pingTimer: ReturnType<typeof setInterval> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let unmounted = false;
+    let reconnectAttempts = 0;
 
-          if (evtType === 'ITEM_VERIFIED') {
-            audioFeedback.playItemVerified();
-            refreshSession();
-          } else if (evtType === 'CART_NOT_EMPTY') {
-            audioFeedback.playWarning();
-            setRemovalToast('Please empty the cart.');
-            setTimeout(() => setRemovalToast(null), 4000);
-            refreshSession();
-          } else if (evtType === 'CART_EMPTY_VERIFIED') {
-            audioFeedback.playItemVerified();
-            setRemovalToast('Cart verified empty. Ready to scan items.');
-            setTimeout(() => setRemovalToast(null), 3000);
-            refreshSession();
-          } else if (evtType === 'ITEM_REMOVED') {
-            audioFeedback.playItemVerified();
-            setRemovalToast(payload.message || 'Item removed from cart.');
-            setTimeout(() => setRemovalToast(null), 3500);
-            refreshSession();
-          } else if (
-            evtType === 'ITEM_MISMATCH' ||
-            evtType === 'UNSCANNED_ITEM_DETECTED' ||
-            evtType === 'ITEM_REMOVAL_DETECTED' ||
-            evtType === 'ITEM_REMOVAL_INITIATED' ||
-            evtType === 'ITEM_WARNING' ||
-            evtType === 'ALERT_TRIGGERED'
-          ) {
-            audioFeedback.playWarning();
-            refreshSession();
-          } else if (evtType === 'ITEM_REMOVED_AWAITING_RESCAN') {
-            audioFeedback.playItemVerified();
-            setRemovalStep('AWAITING_RESCAN');
-            setRemovalStatusMsg('Item removed. Please rescan its barcode to take it off your bill.');
-            refreshSession();
-          } else if (evtType === 'WARNING_CLEARED' || evtType === 'ALERT_CLEARED' || evtType === 'ITEM_SCANNED_PENDING' || evtType === 'REMOVAL_CANCELLED') {
-            refreshSession();
-          } else if (evtType === 'CART_CAMERA_STATUS') {
-            setSession((prev) => ({
-              ...prev,
-              camera_status: payload.camera_status,
-              can_checkout: payload.camera_status === 'ONLINE' ? prev.can_checkout : false
-            }));
-            refreshSession();
+    const connect = () => {
+      if (unmounted) return;
+      const sessionToken = session.session_token || (typeof window !== 'undefined' ? localStorage.getItem('smartcart_session_token') : null);
+      const tokenQuery = sessionToken ? `?token=${encodeURIComponent(sessionToken)}` : '';
+      try {
+        ws = new WebSocket(`${getWsBaseUrl()}/ws/cart/${session.cart_id}${tokenQuery}`);
+        unregisterWs = wsRegistry.register(ws);
+        ws.onopen = () => {
+          reconnectAttempts = 0;
+          refreshSession();
+          if (pingTimer) clearInterval(pingTimer);
+          pingTimer = setInterval(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send('ping');
+            }
+          }, 20000);
+        };
+        ws.onmessage = (event) => {
+          if (event.data === 'pong') return;
+          try {
+            const payload = JSON.parse(event.data);
+            const { event: evtType } = payload;
+
+            if (evtType === 'ITEM_VERIFIED') {
+              audioFeedback.playItemVerified();
+              refreshSession();
+            } else if (evtType === 'CART_NOT_EMPTY') {
+              audioFeedback.playWarning();
+              setRemovalToast('Please empty the cart.');
+              setTimeout(() => setRemovalToast(null), 4000);
+              refreshSession();
+            } else if (evtType === 'CART_EMPTY_VERIFIED') {
+              audioFeedback.playItemVerified();
+              setRemovalToast('Cart verified empty. Ready to scan items.');
+              setTimeout(() => setRemovalToast(null), 3000);
+              refreshSession();
+            } else if (evtType === 'ITEM_REMOVED') {
+              audioFeedback.playItemVerified();
+              setRemovalToast(payload.message || 'Item removed from cart.');
+              setTimeout(() => setRemovalToast(null), 3500);
+              refreshSession();
+            } else if (
+              evtType === 'ITEM_MISMATCH' ||
+              evtType === 'UNSCANNED_ITEM_DETECTED' ||
+              evtType === 'ITEM_REMOVAL_DETECTED' ||
+              evtType === 'ITEM_REMOVAL_INITIATED' ||
+              evtType === 'ITEM_WARNING' ||
+              evtType === 'ALERT_TRIGGERED'
+            ) {
+              audioFeedback.playWarning();
+              refreshSession();
+            } else if (evtType === 'ITEM_REMOVED_AWAITING_RESCAN') {
+              audioFeedback.playItemVerified();
+              setRemovalStep('AWAITING_RESCAN');
+              setRemovalStatusMsg('Item removed. Please rescan its barcode to take it off your bill.');
+              refreshSession();
+            } else if (evtType === 'WARNING_CLEARED' || evtType === 'ALERT_CLEARED' || evtType === 'ITEM_SCANNED_PENDING' || evtType === 'REMOVAL_CANCELLED' || evtType === 'CART_REFERENCE_CAPTURED') {
+              refreshSession();
+            } else if (evtType === 'CART_CAMERA_STATUS') {
+              setSession((prev) => ({
+                ...prev,
+                camera_status: payload.camera_status,
+                can_checkout: payload.camera_status === 'ONLINE' ? prev.can_checkout : false
+              }));
+              refreshSession();
+            }
+          } catch (e) {
+            console.error('Error parsing WS message:', e);
           }
-        } catch (e) {
-          console.error('Error parsing WS message:', e);
-        }
-      };
-    } catch (e) {
-      console.warn('WS connection error:', e);
-    }
+        };
+        ws.onclose = () => {
+          if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          if (unregisterWs) {
+            unregisterWs();
+            unregisterWs = null;
+          }
+          if (!unmounted) {
+            const delay = Math.min(1500 * Math.pow(1.5, reconnectAttempts), 5000);
+            reconnectAttempts++;
+            reconnectTimer = setTimeout(connect, delay);
+          }
+        };
+      } catch (e) {
+        console.warn('WS connection error:', e);
+      }
+    };
+
+    connect();
 
     return () => {
+      unmounted = true;
+      if (pingTimer) clearInterval(pingTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (unregisterWs) unregisterWs();
-      if (ws) ws.close();
+      if (ws) {
+        ws.onclose = null;
+        ws.close();
+      }
     };
   }, [session.cart_id]);
 

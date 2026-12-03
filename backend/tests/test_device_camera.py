@@ -249,6 +249,81 @@ def test_device_reference_frame_preview():
         assert latest["is_reference"] is True
         assert latest["data"] == ref_image
 
+
+def test_device_reference_frame_replaces_old_and_resets_empty_verified():
+    """Capturing a new reference_frame via device WS removes the old reference and resets cart_empty_verified."""
+    import base64
+    from io import BytesIO
+    from unittest.mock import patch
+    from PIL import Image
+    from app.models.session import CartSession
+    from app.websocket.device_handler import get_tracker
+
+    old_uri = "supabase://smartcart-evidence/cart_references/cart-003-test-id/old_ref.jpg"
+    db = TestingSessionLocal()
+    try:
+        cart = db.query(Cart).filter(Cart.id == "cart-003-test-id").first()
+        cart.reference_image_path = old_uri
+        sess = CartSession(
+            id="sess-ws-ref-replace",
+            cart_id=cart.id,
+            status="ACTIVE",
+            cart_empty_verified=True,
+        )
+        db.add(sess)
+        db.commit()
+    finally:
+        db.close()
+
+    img = Image.new("RGB", (160, 120), color=(210, 210, 210))
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    ref_image = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("utf-8")
+
+    deleted_refs = []
+
+    def fake_delete(object_ref):
+        deleted_refs.append(object_ref)
+        return True
+
+    def fake_upload(object_path, data, content_type="image/jpeg", bucket=None):
+        return f"supabase://smartcart-evidence/{object_path}"
+
+    with patch("app.services.storage_service.storage_service.delete_object", side_effect=fake_delete), \
+         patch("app.services.storage_service.storage_service.upload_bytes", side_effect=fake_upload):
+        client = TestClient(app)
+        with client.websocket_connect("/ws/device") as ws:
+            ws.send_text(json.dumps({
+                "type": "auth",
+                "token": RAW_DEVICE_TOKEN
+            }))
+            json.loads(ws.receive_text())
+
+            ws.send_text(json.dumps({
+                "type": "reference_frame",
+                "data": ref_image,
+                "is_reference": True,
+                "face_present": False
+            }))
+
+            ack = json.loads(ws.receive_text())
+            assert ack["type"] == "reference_ack"
+            assert ack["status"] == "REFERENCE_SAVED"
+
+    assert old_uri in deleted_refs
+    tracker = get_tracker("cart-003-test-id")
+    assert tracker.ref_background is not None
+    assert tracker.last_stable_frame is None
+
+    db = TestingSessionLocal()
+    try:
+        cart = db.query(Cart).filter(Cart.id == "cart-003-test-id").first()
+        sess = db.query(CartSession).filter(CartSession.id == "sess-ws-ref-replace").first()
+        assert cart.reference_image_path == "supabase://smartcart-evidence/cart_references/cart-003-test-id/reference.jpg"
+        assert sess.cart_empty_verified is False
+    finally:
+        db.close()
+
 def test_device_oversized_frame_rejected():
     """Frame exceeding 200 KB limit must be rejected with frame_error."""
     client = TestClient(app)

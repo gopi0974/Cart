@@ -80,15 +80,15 @@ export class CartCameraManager {
   private lastFpsCalcTime = Date.now();
   private currentFps = 0;
 
-  // Frame specs: 640x480 at ~3.3 FPS (300ms) during motion, quality 0.70
+  // Frame specs: 640x480 at up to ~5 FPS during motion, 350ms steady confirmation cadence
   private readonly targetWidth = 640;
   private readonly targetHeight = 480;
   private readonly jpegQuality = 0.70;
-  private readonly frameIntervalMs = 250; // ~4 FPS during motion
-  private readonly keepAliveIntervalMs = 800; // 0.8s steady preview/keep-alive frame when idle
-  private readonly motionThreshold = 22; // Pixel difference sensitivity
-  private readonly motionPixelRatio = 0.025; // 2.5% of pixels changed to trigger motion
-  private readonly motionCooldownMs = 450; // Fast settle after movement ceases
+  private readonly frameIntervalMs = 200; // ~5 FPS during motion
+  private readonly keepAliveIntervalMs = 350; // Fast 0.35s steady preview/verification cadence
+  private readonly motionThreshold = 26; // Ignore minor camera grain while catching hand/item motion
+  private readonly motionPixelRatio = 0.03; // 3% of pixels changed to trigger motion
+  private readonly motionCooldownMs = 200; // Settle rapidly once movement stops
 
   constructor(config: CartCameraConfig) {
     this.config = config;
