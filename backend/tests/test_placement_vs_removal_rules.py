@@ -835,3 +835,178 @@ async def test_removing_unscanned_item_clears_warning_even_with_missing_or_pendi
     assert unscanned_alert.status == "RESOLVED"
     remaining_placeholder = db_session.query(CartItem).filter(CartItem.id == "itm-placeholder-unscanned").first()
     assert remaining_placeholder is None
+
+
+@pytest.mark.anyio
+async def test_returning_removed_item_at_different_angle_clears_removal_warning_via_catalog(db_session):
+    """Putting a removed item back in the basket at a rotated angle matches via 360 catalog vectors and clears the warning."""
+    from app.models.product import ProductEmbedding
+    from app.models.alert import ReviewCase
+
+    vec_front = [1.0, 0.0] + [0.0] * 510
+    vec_back = [0.0, 1.0] + [0.0] * 510  # orthogonal (0.0 cosine sim vs vec_front!)
+
+    db_session.add(ProductEmbedding(
+        product_id="prod-1",
+        barcode="111111",
+        angle_tag="back",
+        embedding_json=json.dumps(vec_back),
+        preprocessing_version="v2_bilinear_224",
+    ))
+
+    sess = CartSession(id="sess-return-rotated", cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=True)
+    db_session.add(sess)
+    db_session.flush()
+
+    item = CartItem(
+        id="itm-rotated-back",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="VERIFIED",
+        crop_embedding=json.dumps(vec_front),
+        bounding_box=json.dumps({"x": 0.2, "y": 0.2, "width": 0.2, "height": 0.2}),
+    )
+    removal_alert = Alert(
+        id="alt-remove-rotated",
+        cart_id="cart-rules-1",
+        session_id=sess.id,
+        item_id=item.id,
+        alert_type="UNAUTHORIZED_REMOVE",
+        violation_type=ViolationType.UNAUTHORIZED_REMOVE.value,
+        severity="HIGH",
+        message="This item appears to have been removed: Product One",
+        status="OPEN",
+    )
+    rc = ReviewCase(
+        id="rc-rotated",
+        alert_id=removal_alert.id,
+        cart_id="cart-rules-1",
+        confidence=0.2,
+        evidence_image_url="",
+        top_candidates_json="[]",
+        status="PENDING",
+    )
+    db_session.add_all([item, removal_alert, rc])
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracker.stable_start_time = time.time() - 1.0
+    tracker.stable_frame_count = 3
+
+    mock_ws = AsyncMock()
+    frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+    with (
+        patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[(80, 70, 180, 170)]),
+        patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=vec_back),
+    ):
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=frame,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+
+    db_session.refresh(removal_alert)
+    db_session.refresh(rc)
+    db_session.refresh(item)
+    assert removal_alert.status == "RESOLVED"
+    assert rc.status == "RESOLVED"
+    assert json.loads(item.crop_embedding) == vec_back
+    unscanned = db_session.query(Alert).filter(
+        Alert.session_id == sess.id,
+        Alert.violation_type == ViolationType.UNSCANNED_ADD.value,
+        Alert.status == "OPEN",
+    ).first()
+    assert unscanned is None
+
+
+@pytest.mark.anyio
+async def test_returning_one_of_two_removed_items_clears_only_returned_item_alert(db_session):
+    """Returning item A while item B is still out resolves A's removal alert immediately while keeping B's open."""
+    vec_a = [1.0, 0.0] + [0.0] * 510
+    vec_b = [0.0, 1.0] + [0.0] * 510
+
+    sess = CartSession(id="sess-partial-return", cart_id="cart-rules-1", status="ACTIVE", cart_empty_verified=True)
+    db_session.add(sess)
+    db_session.flush()
+
+    item_a = CartItem(
+        id="itm-part-a",
+        session_id=sess.id,
+        product_id="prod-1",
+        quantity=1,
+        unit_price=20.0,
+        status="VERIFIED",
+        crop_embedding=json.dumps(vec_a),
+        bounding_box=json.dumps({"x": 0.1, "y": 0.2, "width": 0.2, "height": 0.2}),
+    )
+    item_b = CartItem(
+        id="itm-part-b",
+        session_id=sess.id,
+        product_id="prod-2",
+        quantity=1,
+        unit_price=30.0,
+        status="VERIFIED",
+        crop_embedding=json.dumps(vec_b),
+        bounding_box=json.dumps({"x": 0.6, "y": 0.2, "width": 0.2, "height": 0.2}),
+    )
+    alt_a = Alert(
+        id="alt-part-a",
+        cart_id="cart-rules-1",
+        session_id=sess.id,
+        item_id=item_a.id,
+        alert_type="UNAUTHORIZED_REMOVE",
+        violation_type=ViolationType.UNAUTHORIZED_REMOVE.value,
+        severity="HIGH",
+        message="Removed A",
+        status="OPEN",
+    )
+    alt_b = Alert(
+        id="alt-part-b",
+        cart_id="cart-rules-1",
+        session_id=sess.id,
+        item_id=item_b.id,
+        alert_type="UNAUTHORIZED_REMOVE",
+        violation_type=ViolationType.UNAUTHORIZED_REMOVE.value,
+        severity="HIGH",
+        message="Removed B",
+        status="OPEN",
+    )
+    db_session.add_all([item_a, item_b, alt_a, alt_b])
+    db_session.commit()
+
+    tracker = get_tracker("cart-rules-1")
+    tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracker.stable_start_time = time.time() - 1.0
+    tracker.stable_frame_count = 3
+
+    mock_ws = AsyncMock()
+    frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+
+    with (
+        patch("app.ai.object_detector.object_detector.detect_all_objects", return_value=[(30, 40, 100, 110)]),
+        patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=vec_a),
+    ):
+        await process_camera_frame(
+            db=db_session,
+            cart_id="cart-rules-1",
+            cart_number="CART-R1",
+            image_data=frame,
+            websocket=mock_ws,
+            hand_present=False,
+            face_present=False,
+            motion=False,
+        )
+
+    db_session.refresh(alt_a)
+    db_session.refresh(alt_b)
+    assert alt_a.status == "RESOLVED"
+    assert alt_b.status == "OPEN"

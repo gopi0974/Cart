@@ -423,6 +423,57 @@ def _run_sync_judgement(
             for itm in verified_items:
                 if itm.id == stored_snap.item_id:
                     itm.bounding_box = json.dumps(det_reg.bounding_box.to_dict())
+
+        # Fallback: match returned VERIFIED items placed back at a different angle/orientation
+        # using their multi-angle 360-degree catalog ProductEmbeddings before raising removal/unscanned alerts.
+        rematched_item_ids: set[str] = set()
+        if not full_match.requires_staff_check and full_match.unmatched_items and full_match.unmatched_objects:
+            verified_by_id = {i.id: i for i in verified_items if i.status == "VERIFIED"}
+            candidate_triples = []
+            for stored_snap in full_match.unmatched_items:
+                if stored_snap.item_id not in verified_by_id:
+                    continue
+                for det_reg in full_match.unmatched_objects:
+                    _, sim_cat = VectorStoreMatcher.verify_claimed_barcode(
+                        db, stored_snap.barcode, det_reg.embedding, high_threshold=th_low
+                    )
+                    if sim_cat < th_low:
+                        continue
+                    beaten_by_other = False
+                    nearest_cat = VectorStoreMatcher.find_nearest_product(db, det_reg.embedding, top_k=2)
+                    for cand in nearest_cat:
+                        c_sim = float(cand.get("similarity", 0.0))
+                        if (
+                            cand.get("barcode") != stored_snap.barcode
+                            and c_sim >= th_low
+                            and (c_sim - sim_cat) >= min_margin
+                        ):
+                            beaten_by_other = True
+                            break
+                    if not beaten_by_other:
+                        candidate_triples.append((float(sim_cat), stored_snap, det_reg))
+
+            candidate_triples.sort(key=lambda t: t[0], reverse=True)
+            matched_region_ids: set[str] = set()
+            for sim_cat, stored_snap, det_reg in candidate_triples:
+                if stored_snap.item_id in rematched_item_ids or det_reg.region_id in matched_region_ids:
+                    continue
+                rematched_item_ids.add(stored_snap.item_id)
+                matched_region_ids.add(det_reg.region_id)
+                full_match.matched_pairs.append((stored_snap, det_reg, sim_cat))
+                itm_obj = verified_by_id.get(stored_snap.item_id)
+                if itm_obj is not None:
+                    itm_obj.crop_embedding = json.dumps(det_reg.embedding)
+                    itm_obj.bounding_box = json.dumps(det_reg.bounding_box.to_dict())
+
+            if rematched_item_ids:
+                full_match.unmatched_items = [
+                    s for s in full_match.unmatched_items if s.item_id not in rematched_item_ids
+                ]
+                full_match.unmatched_objects = [
+                    r for r in full_match.unmatched_objects if r.region_id not in matched_region_ids
+                ]
+
         db.commit()
 
         if full_match.requires_staff_check:
@@ -654,24 +705,35 @@ def _run_sync_judgement(
                     db.delete(pi)
                 db.commit()
 
-        # 5b. If ALL verified items are present in cart, clear open UNAUTHORIZED_REMOVE alerts
-        if not full_match.unmatched_items:
-            removal_alerts = (
-                db.query(Alert)
-                .filter(
-                    Alert.session_id == active_session.id,
-                    Alert.status == "OPEN",
-                    or_(
-                        Alert.violation_type == ViolationType.UNAUTHORIZED_REMOVE.value,
-                        Alert.alert_type.in_(["UNAUTHORIZED_REMOVE", "REMOVAL_WITHOUT_RESCAN"]),
-                    ),
-                )
-                .all()
+        # 5b. Clear open UNAUTHORIZED_REMOVE alerts per returned item (or all if zero unmatched items remain)
+        missing_item_ids = {s.item_id for s in full_match.unmatched_items}
+        removal_alerts_q = db.query(Alert).filter(
+            Alert.session_id == active_session.id,
+            Alert.status == "OPEN",
+            or_(
+                Alert.violation_type == ViolationType.UNAUTHORIZED_REMOVE.value,
+                Alert.alert_type.in_(["UNAUTHORIZED_REMOVE", "REMOVAL_WITHOUT_RESCAN"]),
+            ),
+        )
+        if missing_item_ids:
+            removal_alerts_q = removal_alerts_q.filter(
+                Alert.item_id.isnot(None),
+                ~Alert.item_id.in_(missing_item_ids),
             )
-            if removal_alerts:
-                for ov in removal_alerts:
-                    _resolve_alert_and_broadcast(ov, "Auto-cleared: item returned to cart.")
-                db.commit()
+        removal_alerts = removal_alerts_q.all()
+        if removal_alerts:
+            from app.models.alert import ReviewCase
+            for ov in removal_alerts:
+                _resolve_alert_and_broadcast(ov, "Auto-cleared: item returned to cart.")
+                pending_rcs = db.query(ReviewCase).filter(
+                    ReviewCase.alert_id == ov.id,
+                    ReviewCase.status == "PENDING",
+                ).all()
+                for rc in pending_rcs:
+                    rc.status = "RESOLVED"
+                    rc.resolution_notes = "Auto-cleared: item returned to cart."
+                    rc.resolved_at = datetime.utcnow()
+            db.commit()
 
         # 5c. Full match auto-clearance for any remaining mismatch / staff-check / violation alerts
         if not full_match.unmatched_items and not full_match.unmatched_objects and not has_pending:
