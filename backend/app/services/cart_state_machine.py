@@ -749,12 +749,14 @@ class CartStateMachine:
         Never creates duplicate open alerts.
         Enforces: resolved violation cannot be re-created within 60s cooldown (R8).
         """
-        # 1. Check 60s cooldown against previously resolved violations for this session/condition (R8)
+        # 1. Check 60s cooldown against previously staff-resolved violations for this session/condition (R8)
+        #    (Auto-cleared alerts with resolved_by=None must NOT suppress genuine new infractions.)
         recent_resolved = (
             db.query(Alert)
             .filter(
                 Alert.session_id == session_id,
                 Alert.status.in_(["RESOLVED", "DISMISSED"]),
+                Alert.resolved_by.isnot(None),
                 Alert.violation_type == violation_type.value,
                 Alert.item_id == item_id,
             )

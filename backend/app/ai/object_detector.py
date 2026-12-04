@@ -97,7 +97,7 @@ class ObjectDetector:
 
             diff = cv2.absdiff(gray_ref, gray_curr)
             _, thresh = cv2.threshold(diff, 28, 255, cv2.THRESH_BINARY)
-            thresh = cv2.dilate(thresh, None, iterations=3)
+            thresh = cv2.dilate(thresh, None, iterations=1)
 
             contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             valid_boxes = []
@@ -113,10 +113,98 @@ class ObjectDetector:
                         continue
                     valid_boxes.append((x, y, x + w, y + h))
 
-            return self._merge_nearby_boxes(valid_boxes, gap_px=12)
+            return self._merge_nearby_boxes(valid_boxes, gap_px=3)
         except Exception as e:
             logger.warning(f"Error detecting all objects: {e}")
             return []
+
+    def extract_expanded_extra_box(
+        self,
+        ref_bgr: Optional[np.ndarray],
+        curr_bgr: Optional[np.ndarray],
+        stored_box: Tuple[float, float, float, float],
+        det_box: Tuple[float, float, float, float],
+    ) -> Optional[Tuple[int, int, int, int]]:
+        """
+        Detect when a newly placed touching item merged into an already-verified item's bounding box
+        (causing >= 60% area growth along width or height) and extract the new protruding region.
+        stored_box / det_box are normalized (x, y, w, h) tuples.
+        """
+        if ref_bgr is None or curr_bgr is None or not HAS_CV2:
+            return None
+
+        sx, sy, sw, sh = stored_box
+        dx, dy, dw, dh = det_box
+        if sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0:
+            return None
+
+        stored_area = sw * sh
+        det_area = dw * dh
+        if stored_area < 0.005:
+            return None
+
+        area_growth_ratio = det_area / stored_area
+        if area_growth_ratio < 1.60 or (det_area - stored_area) < 0.04:
+            return None
+
+        w_ratio = dw / sw
+        h_ratio = dh / sh
+        if max(w_ratio, h_ratio) < 1.40:
+            return None
+
+        h_frame, w_frame = curr_bgr.shape[:2]
+        dx1 = max(0, int(dx * w_frame))
+        dy1 = max(0, int(dy * h_frame))
+        dx2 = min(w_frame, int((dx + dw) * w_frame))
+        dy2 = min(h_frame, int((dy + dh) * h_frame))
+
+        sx1 = max(dx1, int(sx * w_frame))
+        sy1 = max(dy1, int(sy * h_frame))
+        sx2 = min(dx2, int((sx + sw) * w_frame))
+        sy2 = min(dy2, int((sy + sh) * h_frame))
+
+        cand_box: Optional[Tuple[int, int, int, int]] = None
+        if w_ratio >= h_ratio:
+            left_w = sx1 - dx1
+            right_w = dx2 - sx2
+            if left_w >= right_w and left_w >= 24:
+                cand_box = (dx1, dy1, sx1, dy2)
+            elif right_w >= 24:
+                cand_box = (sx2, dy1, dx2, dy2)
+            else:
+                mid_x = dx1 + (dx2 - dx1) // 2
+                cand_box = (mid_x, dy1, dx2, dy2)
+        else:
+            top_h = sy1 - dy1
+            bot_h = dy2 - sy2
+            if top_h >= bot_h and top_h >= 24:
+                cand_box = (dx1, dy1, dx2, sy1)
+            elif bot_h >= 24:
+                cand_box = (dx1, sy2, dx2, dy2)
+            else:
+                mid_y = dy1 + (dy2 - dy1) // 2
+                cand_box = (dx1, mid_y, dx2, dy2)
+
+        if not cand_box:
+            return None
+        cx1, cy1, cx2, cy2 = cand_box
+        if (cx2 - cx1) < 20 or (cy2 - cy1) < 20:
+            return None
+
+        try:
+            ref_resized = cv2.resize(ref_bgr, (w_frame, h_frame)) if ref_bgr.shape[:2] != (h_frame, w_frame) else ref_bgr
+            gray_ref = cv2.cvtColor(ref_resized[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2GRAY)
+            gray_curr = cv2.cvtColor(curr_bgr[cy1:cy2, cx1:cx2], cv2.COLOR_BGR2GRAY)
+            med_shift = int(np.clip(np.median(gray_curr.astype(np.int16) - gray_ref.astype(np.int16)), -40, 40))
+            if med_shift != 0:
+                gray_curr = np.clip(gray_curr.astype(np.int16) - med_shift, 0, 255).astype(np.uint8)
+            roi_diff = cv2.absdiff(gray_ref, gray_curr)
+            if float(np.mean(roi_diff)) < 12.0 or int(np.max(roi_diff)) < 35:
+                return None
+        except Exception:
+            return None
+
+        return cand_box
 
     def compute_motion_box(
         self,

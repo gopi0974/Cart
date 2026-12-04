@@ -396,3 +396,172 @@ async def test_unscanned_alert_raised_when_no_scan_and_grace_period_expired():
     assert "unscanned_alert_reason" in latest_trace
     assert "grace period expired" in latest_trace["unscanned_alert_reason"]
     db.close()
+
+
+@pytest.mark.anyio
+async def test_duplicate_same_product_without_scan_raises_warning_both_separate_and_touching():
+    """
+    1. Scan Product A -> place and verify in cart.
+    2. Immediately place a second identical Product A WITHOUT scanning:
+       - Case A: Placed nearby/separate -> detected as 2nd region -> UNSCANNED_ADD raised immediately (no 10s stale grace delay).
+       - Case B: Placed touching 1st item (merged box) -> expanded box extracted -> UNSCANNED_ADD raised.
+       - Removing the 2nd item back out auto-clears the warning.
+    """
+    from app.services.cart_state_machine import CartStateMachine, ViolationType
+
+    db = TestingSessionLocal()
+    try:
+        cart = Cart(
+            cart_number="CART-DUP-ADD",
+            qr_code_token="qr-dup-add",
+            device_token_hash="hash-dup-add",
+            is_enabled=True,
+            camera_status="ONLINE",
+            status="ACTIVE",
+        )
+        product = Product(
+            name="Choco Biscuit Pack",
+            barcode="890123450001",
+            price=20.0,
+            brand="Crunch",
+            category="Snacks",
+            is_active=True,
+        )
+        db.add_all([cart, product])
+        db.commit()
+
+        session = CartSession(
+            cart_id=cart.id,
+            status="ACTIVE",
+            cart_empty_verified=True,
+        )
+        db.add(session)
+        db.commit()
+
+        unit_emb = [0.0] * 512
+        unit_emb[0] = 1.0
+
+        verified_item = CartItem(
+            session_id=session.id,
+            product_id=product.id,
+            quantity=1,
+            unit_price=product.price,
+            status="VERIFIED",
+            scanned_at=datetime.utcnow() - timedelta(seconds=2),
+            verified_at=datetime.utcnow(),
+            crop_embedding=json.dumps(unit_emb),
+            bounding_box=json.dumps({"x": 40 / 320, "y": 60 / 240, "width": 70 / 320, "height": 110 / 240}),
+        )
+        db.add(verified_item)
+        db.commit()
+
+        # Verify that after verification completes, last_scanned_time resets to 0.0
+        tracker = get_tracker(cart.id)
+        tracker.last_scanned_time = time.time() - 1.5
+        tracker.ref_background = np.zeros((240, 320, 3), dtype=np.uint8)
+
+        # Simulate Verify completion via SessionService
+        p_dummy = CartItem(
+            session_id=session.id,
+            product_id=product.id,
+            quantity=1,
+            unit_price=product.price,
+            status="PENDING",
+            scanned_at=datetime.utcnow(),
+        )
+        db.add(p_dummy)
+        db.commit()
+        with patch("app.websocket.manager.ws_manager.broadcast_to_cart", new_callable=AsyncMock):
+            await SessionService.verify_item_placement(db, session.id, product.barcode, confidence=0.95)
+        assert tracker.last_scanned_time == 0.0
+
+        # Keep only 1 VERIFIED item (with 1x bounding box) to simulate Case A & Case B cleanly
+        db.delete(p_dummy)
+        db.commit()
+
+        # Case A: Two nearby rectangles (8px gap) MUST NOT merge into one box
+        frame_two_sep = np.zeros((240, 320, 3), dtype=np.uint8)
+        frame_two_sep[60:170, 40:110] = (200, 180, 120)
+        frame_two_sep[60:170, 118:188] = (200, 180, 120)
+
+        mock_ws = AsyncMock()
+        tracker.stable_start_time = time.time() - 2.0
+        tracker.stable_frame_count = 5
+        tracker.last_judged_time = time.time() - 5.0
+        tracker.last_judged_frame = None
+
+        with patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=unit_emb), \
+             patch("app.ai.vector_store.VectorStoreMatcher.find_nearest_product", return_value=[{"id": product.id, "product_id": product.id, "product_name": product.name, "barcode": product.barcode, "similarity": 0.92}]), \
+             patch("app.websocket.manager.ws_manager.broadcast_to_cart", new_callable=AsyncMock), \
+             patch("app.websocket.manager.ws_manager.broadcast_to_admin", new_callable=AsyncMock):
+            await process_camera_frame(
+                db=db,
+                cart_id=cart.id,
+                cart_number=cart.cart_number,
+                image_data=frame_two_sep,
+                websocket=mock_ws,
+                hand_present=False,
+                face_present=False,
+                motion=False,
+            )
+
+        open_unscanned_a = db.query(Alert).filter(
+            Alert.session_id == session.id,
+            Alert.status == "OPEN",
+            Alert.violation_type == ViolationType.UNSCANNED_ADD.value,
+        ).all()
+        assert len(open_unscanned_a) == 1
+
+        # Simulate removing the extra item -> auto-clears (resolved_by is None)
+        frame_single = np.zeros((240, 320, 3), dtype=np.uint8)
+        frame_single[60:170, 40:110] = (200, 180, 120)
+        tracker.stable_start_time = time.time() - 2.0
+        tracker.stable_frame_count = 5
+        tracker.last_judged_time = time.time() - 5.0
+        tracker.last_judged_frame = None
+        with patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=unit_emb), \
+             patch("app.websocket.manager.ws_manager.broadcast_to_cart", new_callable=AsyncMock), \
+             patch("app.websocket.manager.ws_manager.broadcast_to_admin", new_callable=AsyncMock):
+            await process_camera_frame(
+                db=db,
+                cart_id=cart.id,
+                cart_number=cart.cart_number,
+                image_data=frame_single,
+                websocket=mock_ws,
+                hand_present=False,
+                face_present=False,
+                motion=False,
+            )
+
+        assert db.query(Alert).filter(Alert.session_id == session.id, Alert.status == "OPEN").count() == 0
+
+        # Case B: Second identical item added right after (within 60s of auto-clear) TOUCHING the 1st item
+        frame_touching = np.zeros((240, 320, 3), dtype=np.uint8)
+        frame_touching[60:170, 40:182] = (200, 180, 120)
+        tracker.stable_start_time = time.time() - 2.0
+        tracker.stable_frame_count = 5
+        tracker.last_judged_time = time.time() - 5.0
+        tracker.last_judged_frame = None
+        with patch("app.ai.feature_extractor.feature_extractor.get_embedding", return_value=unit_emb), \
+             patch("app.ai.vector_store.VectorStoreMatcher.find_nearest_product", return_value=[{"id": product.id, "product_id": product.id, "product_name": product.name, "barcode": product.barcode, "similarity": 0.92}]), \
+             patch("app.websocket.manager.ws_manager.broadcast_to_cart", new_callable=AsyncMock), \
+             patch("app.websocket.manager.ws_manager.broadcast_to_admin", new_callable=AsyncMock):
+            await process_camera_frame(
+                db=db,
+                cart_id=cart.id,
+                cart_number=cart.cart_number,
+                image_data=frame_touching,
+                websocket=mock_ws,
+                hand_present=False,
+                face_present=False,
+                motion=False,
+            )
+
+        open_unscanned_b = db.query(Alert).filter(
+            Alert.session_id == session.id,
+            Alert.status == "OPEN",
+            Alert.violation_type == ViolationType.UNSCANNED_ADD.value,
+        ).all()
+        assert len(open_unscanned_b) == 1
+    finally:
+        db.close()

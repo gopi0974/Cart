@@ -566,6 +566,7 @@ class SessionService:
         tracker.has_pending_items = (remaining_pending > 0)
         if not tracker.has_pending_items:
             tracker.last_pending_item_id = None
+            tracker.last_scanned_time = 0.0
 
         if open_alerts or unscanned_placeholders:
             for al in open_alerts:

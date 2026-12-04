@@ -419,7 +419,61 @@ def _run_sync_judgement(
                     kept_pairs.append((stored_snap, det_reg, sim))
             full_match.matched_pairs = kept_pairs
 
+        expanded_touching_item_ids: set[str] = set()
+        if (
+            not has_pending
+            and not full_match.requires_staff_check
+            and ref_background is not None
+            and not full_match.unmatched_objects
+            and len(full_match.matched_pairs) > 0
+        ):
+            for stored_snap, det_reg, _ in full_match.matched_pairs:
+                extra_px = object_detector.extract_expanded_extra_box(
+                    ref_bgr=ref_background,
+                    curr_bgr=img_bgr,
+                    stored_box=(
+                        stored_snap.bounding_box.x,
+                        stored_snap.bounding_box.y,
+                        stored_snap.bounding_box.width,
+                        stored_snap.bounding_box.height,
+                    ),
+                    det_box=(
+                        det_reg.bounding_box.x,
+                        det_reg.bounding_box.y,
+                        det_reg.bounding_box.width,
+                        det_reg.bounding_box.height,
+                    ),
+                )
+                if extra_px:
+                    ex1, ey1, ex2, ey2 = extra_px
+                    try:
+                        extra_crop = object_detector.crop_object(img_bgr, extra_px)
+                        extra_prep = preprocess_product_image_for_embedding(extra_crop)
+                        extra_emb = feature_extractor.get_embedding(extra_prep)
+                        del extra_crop, extra_prep
+                        extra_reg = DetectedRegion(
+                            region_id=f"touch_{stored_snap.item_id}_{int(now * 1000)}",
+                            bounding_box=BoundingBox(
+                                x=round(ex1 / w_frame, 4),
+                                y=round(ey1 / h_frame, 4),
+                                width=round((ex2 - ex1) / w_frame, 4),
+                                height=round((ey2 - ey1) / h_frame, 4),
+                            ),
+                            embedding=extra_emb,
+                            confidence=1.0,
+                        )
+                        full_match.unmatched_objects.append(extra_reg)
+                        expanded_touching_item_ids.add(stored_snap.item_id)
+                        logger.warning(
+                            f"[{cart_number}] Detected expanded touching object on '{stored_snap.product_name}' "
+                            f"(stored={stored_snap.bounding_box.to_dict()}, merged={det_reg.bounding_box.to_dict()})"
+                        )
+                    except Exception as exp_err:
+                        logger.warning(f"[{cart_number}] Expanded crop extraction failed: {exp_err}")
+
         for stored_snap, det_reg, sim in full_match.matched_pairs:
+            if stored_snap.item_id in expanded_touching_item_ids:
+                continue
             for itm in verified_items:
                 if itm.id == stored_snap.item_id:
                     itm.bounding_box = json.dumps(det_reg.bounding_box.to_dict())
@@ -1722,6 +1776,7 @@ async def process_camera_frame(
         if judgement_res.get("item_verified"):
             tracker.has_pending_items = False
             tracker.last_pending_item_id = None
+            tracker.last_scanned_time = 0.0
 
         # Dispatch websocket messages to cart camera client
         for ws_msg in judgement_res.get("websocket_messages", []):
