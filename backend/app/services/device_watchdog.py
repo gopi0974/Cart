@@ -253,20 +253,24 @@ async def release_idle_sessions(
     return released_ids
 
 
-async def run_camera_watchdog(check_interval_seconds: int = 1, timeout_seconds: int = 7):
+async def run_camera_watchdog(check_interval_seconds: int = 2, timeout_seconds: int = 7):
     """
     Background watchdog task that maintains cart camera status and releases idle sessions.
     If an ONLINE cart receives no frames or heartbeats for > timeout_seconds (7s),
-    it transitions to OFFLINE within ~7-8s, alerts Admin, and pushes status to Shopper session.
+    it transitions to OFFLINE within ~7-9s, alerts Admin, and pushes status to Shopper session.
+    Idle session release runs every 30s to keep database pool pressure minimal.
     """
     logger.info(f"Cart camera hardware watchdog service started ({timeout_seconds}s timeout).")
+    tick = 0
     while True:
         try:
             await asyncio.sleep(check_interval_seconds)
+            tick += 1
             db = SessionLocal()
             try:
                 await check_cart_timeouts(db=db, timeout_seconds=timeout_seconds)
-                await release_idle_sessions(db=db)
+                if tick % 15 == 0:
+                    await release_idle_sessions(db=db)
             finally:
                 db.close()
         except asyncio.CancelledError:

@@ -9,7 +9,7 @@ from typing import Optional, Any, Dict, Tuple
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import or_, and_
 from sqlalchemy.orm import Session
-from app.database import SessionLocal
+from app.database import SessionLocal, open_ws_db_session
 from app.models.cart import Cart
 from app.models.session import CartItem, CartSession
 from app.models.alert import Alert
@@ -1743,6 +1743,12 @@ async def process_camera_frame(
         grace_period = getattr(settings, "UNSCANNED_GRACE_PERIOD_SECONDS", 10.0)
         time_since_scan = (now - tracker.last_scanned_time) if tracker.last_scanned_time > 0 else 999.0
 
+        active_session_id = active_session.id
+        judgement_bind = db.get_bind() if db else None
+        if close_db_when_done and db:
+            db.close()
+            db = None
+
         cart_judging_active.add(cart_id)
         try:
             async with global_judgement_semaphore:
@@ -1750,7 +1756,7 @@ async def process_camera_frame(
                     _run_sync_judgement,
                     cart_id,
                     cart_number,
-                    active_session.id,
+                    active_session_id,
                     img_bgr.copy(),
                     tracker.ref_background.copy() if tracker.ref_background is not None else None,
                     hand_was_present,
@@ -1758,7 +1764,7 @@ async def process_camera_frame(
                     now,
                     time_since_scan,
                     grace_period,
-                    db.get_bind() if db else None
+                    judgement_bind
                 )
         finally:
             cart_judging_active.discard(cart_id)
@@ -1843,50 +1849,55 @@ async def handle_device_websocket(
     raw_token = str(first_payload.get("token")).strip()
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
-    # 3. Derive cart identity solely from token hash in database
-    created_db = False
-    if db is None:
-        db = SessionLocal()
-        created_db = True
-    cart = None
+    # 3. Derive cart identity solely from token hash using a short-lived DB session
+    cart_id: Optional[str] = None
+    cart_number: Optional[str] = None
+    cart_status_init: str = "IDLE"
+    db_bind: Any = None
+    auth_hb_iso: str = datetime.utcnow().isoformat()
 
     try:
-        cart = db.query(Cart).filter(Cart.device_token_hash == token_hash).first()
+        with open_ws_db_session(websocket) as auth_db:
+            db_bind = auth_db.get_bind()
+            cart = auth_db.query(Cart).filter(Cart.device_token_hash == token_hash).first()
 
-        if not cart:
-            logger.warning(f"Device auth failed: Unknown device token prefix '{raw_token[:4] if len(raw_token) >= 4 else '***'}...'")
-            audit = AuditLog(
-                action="DEVICE_AUTH_FAILURE",
-                entity_type="CART_DEVICE",
-                details_json=json.dumps({"token_prefix": raw_token[:4] if len(raw_token) >= 4 else "none"})
-            )
-            db.add(audit)
-            db.commit()
-            await websocket.close(code=4004, reason="Unknown device token")
-            return
+            if not cart:
+                logger.warning(f"Device auth failed: Unknown device token prefix '{raw_token[:4] if len(raw_token) >= 4 else '***'}...'")
+                audit = AuditLog(
+                    action="DEVICE_AUTH_FAILURE",
+                    entity_type="CART_DEVICE",
+                    details_json=json.dumps({"token_prefix": raw_token[:4] if len(raw_token) >= 4 else "none"})
+                )
+                auth_db.add(audit)
+                auth_db.commit()
+                await websocket.close(code=4004, reason="Unknown device token")
+                return
 
-        if not cart.is_enabled:
-            logger.warning(f"Device connection rejected: Cart '{cart.cart_number}' is disabled.")
-            audit = AuditLog(
-                action="DISABLED_DEVICE_ATTEMPT",
-                entity_type="CART_DEVICE",
-                entity_id=cart.id,
-                details_json=json.dumps({"cart_number": cart.cart_number})
-            )
-            db.add(audit)
-            db.commit()
-            await websocket.close(code=4005, reason="Cart is disabled by store staff")
-            return
+            if not cart.is_enabled:
+                logger.warning(f"Device connection rejected: Cart '{cart.cart_number}' is disabled.")
+                audit = AuditLog(
+                    action="DISABLED_DEVICE_ATTEMPT",
+                    entity_type="CART_DEVICE",
+                    entity_id=cart.id,
+                    details_json=json.dumps({"cart_number": cart.cart_number})
+                )
+                auth_db.add(audit)
+                auth_db.commit()
+                await websocket.close(code=4005, reason="Cart is disabled by store staff")
+                return
 
-        cart_id = cart.id
-        cart_number = cart.cart_number
+            cart_id = cart.id
+            cart_number = cart.cart_number
 
-        # 4. Concurrency Policy: Single device connection per cart (new connection replaces previous)
-        await ws_manager.connect_device(cart_id, websocket)
+            # 4. Concurrency Policy: Single device connection per cart (new connection replaces previous)
+            await ws_manager.connect_device(cart_id, websocket)
 
-        cart.camera_status = "ONLINE"
-        cart.last_heartbeat = datetime.utcnow()
-        db.commit()
+            hb_now = datetime.utcnow()
+            cart.camera_status = "ONLINE"
+            cart.last_heartbeat = hb_now
+            cart_status_init = cart.status
+            auth_hb_iso = hb_now.isoformat()
+            auth_db.commit()
 
         # Record activity timestamp in watchdog
         record_device_activity(cart_id)
@@ -1898,8 +1909,8 @@ async def handle_device_websocket(
             "cart_id": cart_id,
             "cart_number": cart_number,
             "camera_status": "ONLINE",
-            "status": cart.status,
-            "last_heartbeat": cart.last_heartbeat.isoformat()
+            "status": cart_status_init,
+            "last_heartbeat": auth_hb_iso
         })
 
         # Broadcast online status to cart channel for mobile shopper app
@@ -2003,7 +2014,7 @@ async def handle_device_websocket(
                             cart_number,
                             jpeg_bytes,
                             websocket,
-                            db_bind=db.get_bind() if db else None,
+                            db_bind=db_bind,
                         )
                     )
 
@@ -2029,18 +2040,19 @@ async def handle_device_websocket(
                         was_offline = False
                         cart_status_now = "IDLE"
                         hb_time = datetime.utcnow()
-                        db_cart = db.query(Cart).filter(Cart.id == cart_id).first()
-                        if db_cart:
-                            was_offline = db_cart.camera_status != "ONLINE"
-                            db_cart.last_heartbeat = hb_time
-                            db_cart.camera_status = "ONLINE"
-                            cart_status_now = db_cart.status
-                            if "battery" in payload:
-                                try:
-                                    db_cart.battery_level = int(payload["battery"])
-                                except (ValueError, TypeError):
-                                    pass
-                            db.commit()
+                        with open_ws_db_session(websocket) as hb_db:
+                            db_cart = hb_db.query(Cart).filter(Cart.id == cart_id).first()
+                            if db_cart:
+                                was_offline = db_cart.camera_status != "ONLINE"
+                                db_cart.last_heartbeat = hb_time
+                                db_cart.camera_status = "ONLINE"
+                                cart_status_now = db_cart.status
+                                if "battery" in payload:
+                                    try:
+                                        db_cart.battery_level = int(payload["battery"])
+                                    except (ValueError, TypeError):
+                                        pass
+                                hb_db.commit()
 
                         if was_offline:
                             await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
@@ -2102,29 +2114,30 @@ async def handle_device_websocket(
                             cart_status_after = None
                             try:
                                 img_bgr, _ = verification_engine._decode_to_cv2(frame_data)
-                                cart_row = db.query(Cart).filter(Cart.id == cart_id).first() if db else None
-                                if cart_row is not None:
-                                    _, _, _ = apply_new_cart_reference(
-                                        db,
-                                        cart_row,
-                                        img_bgr,
-                                        require_storage=False,
-                                        resolution_note="Empty-cart reference captured from cart device.",
-                                    )
-                                    db.commit()
-                                    cart_status_after = cart_row.status
-                                else:
-                                    tracker = get_tracker(cart_id)
-                                    delete_persisted_cart_reference(cart_id)
-                                    tracker.ref_background = img_bgr.copy()
-                                    tracker.last_stable_frame = None
-                                    tracker.last_judged_frame = None
-                                    tracker.stable_start_time = 0.0
-                                    tracker.stable_frame_count = 0
-                                    tracker.hand_left_time = 0.0
-                                    tracker.hand_activity_marker = False
-                                    tracker.hand_in_frame = False
-                                    tracker.face_seen_start_time = 0.0
+                                with open_ws_db_session(websocket) as ref_db:
+                                    cart_row = ref_db.query(Cart).filter(Cart.id == cart_id).first()
+                                    if cart_row is not None:
+                                        _, _, _ = apply_new_cart_reference(
+                                            ref_db,
+                                            cart_row,
+                                            img_bgr,
+                                            require_storage=False,
+                                            resolution_note="Empty-cart reference captured from cart device.",
+                                        )
+                                        ref_db.commit()
+                                        cart_status_after = cart_row.status
+                                    else:
+                                        tracker = get_tracker(cart_id)
+                                        delete_persisted_cart_reference(cart_id)
+                                        tracker.ref_background = img_bgr.copy()
+                                        tracker.last_stable_frame = None
+                                        tracker.last_judged_frame = None
+                                        tracker.stable_start_time = 0.0
+                                        tracker.stable_frame_count = 0
+                                        tracker.hand_left_time = 0.0
+                                        tracker.hand_activity_marker = False
+                                        tracker.hand_in_frame = False
+                                        tracker.face_seen_start_time = 0.0
                             except Exception as e:
                                 logger.warning(f"[{cart_number}] Could not decode/persist reference frame: {e}")
 
@@ -2171,7 +2184,7 @@ async def handle_device_websocket(
                                 motion=bool(payload.get("motion", False)),
                                 face_boxes=face_boxes,
                                 detector_profile=detector_profile,
-                                db_bind=db.get_bind() if db else None,
+                                db_bind=db_bind,
                             ))
                         elif frame_data:
                             # Process frame if not a face and under limit
@@ -2186,7 +2199,7 @@ async def handle_device_websocket(
                                 motion=bool(payload.get("motion", False)),
                                 face_boxes=face_boxes,
                                 detector_profile=detector_profile,
-                                db_bind=db.get_bind() if db else None,
+                                db_bind=db_bind,
                             ))
                         else:
                             await websocket.send_json({
@@ -2222,41 +2235,43 @@ async def handle_device_websocket(
     except WebSocketDisconnect as ws_disc:
         close_code = getattr(ws_disc, "code", 1006)
         close_reason = getattr(ws_disc, "reason", None) or "Device disconnected"
-        logger.info(f"[{cart.cart_number if cart else 'UNKNOWN'}] Cart camera device disconnected: code={close_code}, reason='{close_reason}'")
-        if cart:
-            record_device_close(cart.id, cart.cart_number, close_code, close_reason)
+        logger.info(f"[{cart_number or 'UNKNOWN'}] Cart camera device disconnected: code={close_code}, reason='{close_reason}'")
+        if cart_id and cart_number:
+            record_device_close(cart_id, cart_number, close_code, close_reason)
     except Exception as e:
-        logger.error(f"[{cart.cart_number if cart else 'UNKNOWN'}] Cart camera device WebSocket error: {e}")
-        if cart:
-            record_device_close(cart.id, cart.cart_number, 1006, f"Unhandled server error: {str(e)[:100]}")
+        logger.error(f"[{cart_number or 'UNKNOWN'}] Cart camera device WebSocket error: {e}")
+        if cart_id and cart_number:
+            record_device_close(cart_id, cart_number, 1006, f"Unhandled server error: {str(e)[:100]}")
     finally:
         if 'ping_task' in locals() and ping_task and not ping_task.done():
             ping_task.cancel()
         if 'active_frame_task' in locals() and active_frame_task and not active_frame_task.done():
             active_frame_task.cancel()
-        if cart:
+        if cart_id:
             try:
-                removed_active = ws_manager.disconnect_device(cart.id, websocket)
+                removed_active = ws_manager.disconnect_device(cart_id, websocket)
                 # Only mark cart OFFLINE if this closing socket was still the active one;
                 # if a newer socket has already replaced it, do NOT wipe its ONLINE state!
-                if removed_active and cart.id not in ws_manager.device_connections:
-                    clear_device_activity(cart.id)
-                    db_cart = db.query(Cart).filter(Cart.id == cart.id).first()
-                    if db_cart:
-                        db_cart.camera_status = "OFFLINE"
-                        db.commit()
+                if removed_active and cart_id not in ws_manager.device_connections:
+                    clear_device_activity(cart_id)
+                    offline_status = None
+                    with open_ws_db_session(websocket) as disc_db:
+                        db_cart = disc_db.query(Cart).filter(Cart.id == cart_id).first()
+                        if db_cart:
+                            db_cart.camera_status = "OFFLINE"
+                            offline_status = db_cart.status
+                            disc_db.commit()
+                    if offline_status is not None:
                         await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
-                            "cart_id": cart.id,
-                            "cart_number": cart.cart_number,
+                            "cart_id": cart_id,
+                            "cart_number": cart_number,
                             "camera_status": "OFFLINE",
-                            "status": db_cart.status
+                            "status": offline_status
                         })
-                        await ws_manager.broadcast_to_cart(cart.id, "CART_CAMERA_STATUS", {
-                            "cart_id": cart.id,
+                        await ws_manager.broadcast_to_cart(cart_id, "CART_CAMERA_STATUS", {
+                            "cart_id": cart_id,
                             "camera_status": "OFFLINE",
                             "message": "Cart camera disconnected."
                         })
             except Exception as ex:
                 logger.error(f"Error updating cart offline status: {ex}")
-        if created_db and db:
-            db.close()

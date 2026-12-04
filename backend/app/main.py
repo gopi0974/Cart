@@ -14,7 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import settings, is_valid_base_url, get_base_url_host, validate_production_secrets
-from app.database import init_db, SessionLocal, check_db_health, get_db
+from app.database import init_db, SessionLocal, check_db_health, get_db, open_ws_db_session
 import app.database as app_db
 from app.utils.seed_data import seed_database
 from app.utils.perf import reset_query_count, get_query_count, db_query_counter
@@ -497,7 +497,6 @@ async def websocket_cart_endpoint(
     websocket: WebSocket,
     cart_id: str,
     token: Optional[str] = None,
-    db: Session = Depends(get_db)
 ):
     """
     Cart-specific channel for Shopper Mobile App and Smart Cart Camera Agent.
@@ -516,7 +515,9 @@ async def websocket_cart_endpoint(
         except Exception:
             auth_token = None
 
-        if not authenticate_cart_ws(cart_id, auth_token, db):
+        with open_ws_db_session(websocket) as db:
+            is_authed = authenticate_cart_ws(cart_id, auth_token, db)
+        if not is_authed:
             logger.warning(f"Rejecting unauthorized /ws/cart/{cart_id} first-message connection.")
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
@@ -524,7 +525,9 @@ async def websocket_cart_endpoint(
         await websocket.send_json({"type": "auth_ok"})
         await ws_manager.connect_cart(websocket, cart_id)
     else:
-        if not authenticate_cart_ws(cart_id, auth_token, db):
+        with open_ws_db_session(websocket) as db:
+            is_authed = authenticate_cart_ws(cart_id, auth_token, db)
+        if not is_authed:
             logger.warning(f"Rejecting unauthorized /ws/cart/{cart_id} connection.")
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
@@ -545,7 +548,6 @@ async def websocket_cart_endpoint(
 async def websocket_admin_endpoint(
     websocket: WebSocket,
     token: Optional[str] = None,
-    db: Session = Depends(get_db)
 ):
     """
     Store staff admin portal channel for real-time fleet events and alerts.
@@ -564,8 +566,9 @@ async def websocket_admin_endpoint(
         except Exception:
             auth_token = None
 
-        user = authenticate_admin_ws(auth_token, db)
-        if not user:
+        with open_ws_db_session(websocket) as db:
+            user_ok = authenticate_admin_ws(auth_token, db) is not None
+        if not user_ok:
             logger.warning("Rejecting unauthorized /ws/admin first-message connection.")
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
@@ -573,8 +576,9 @@ async def websocket_admin_endpoint(
         await websocket.send_json({"type": "auth_ok"})
         await ws_manager.connect_admin(websocket)
     else:
-        user = authenticate_admin_ws(auth_token, db)
-        if not user:
+        with open_ws_db_session(websocket) as db:
+            user_ok = authenticate_admin_ws(auth_token, db) is not None
+        if not user_ok:
             logger.warning("Rejecting unauthorized /ws/admin connection.")
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
@@ -595,13 +599,12 @@ async def websocket_admin_endpoint(
 async def websocket_device_endpoint(
     websocket: WebSocket,
     token: Optional[str] = None,
-    db: Session = Depends(get_db)
 ):
     """
     Dedicated authenticated hardware / webcam streaming channel.
     Authenticates via device token, derives cart context server-side.
     """
-    await handle_device_websocket(websocket, token=token, db=db)
+    await handle_device_websocket(websocket, token=token)
 
 @app.get("/")
 def root():

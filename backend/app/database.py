@@ -1,5 +1,6 @@
 import logging
 import time
+from contextlib import contextmanager
 from typing import Generator
 from fastapi import HTTPException, status
 from sqlalchemy import create_engine, text
@@ -102,6 +103,52 @@ def get_db() -> Generator[Session, None, None]:
         raise e
     finally:
         db.close()
+
+@contextmanager
+def open_ws_db_session(websocket=None):
+    """
+    Yields a short-lived SQLAlchemy Session for WebSocket auth/events and immediately
+    closes it so idle WebSockets never hold database pool connections open.
+    Honors FastAPI dependency_overrides[get_db] during tests.
+    """
+    override = None
+    if websocket is not None:
+        ws_app = getattr(websocket, "app", None)
+        if ws_app is not None and hasattr(ws_app, "dependency_overrides"):
+            override = ws_app.dependency_overrides.get(get_db)
+
+    if override is not None:
+        gen = override()
+        db = next(gen)
+        try:
+            yield db
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            try:
+                next(gen, None)
+            except Exception:
+                pass
+    else:
+        if SessionLocal is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database service unavailable: DATABASE_URL not configured."
+            )
+        if not database_ok and not check_db_health():
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database service unavailable: Unable to establish connection to PostgreSQL."
+            )
+        db = SessionLocal()
+        try:
+            yield db
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
 def init_db():
     """Run migrations and ensure database schema is up-to-date."""
