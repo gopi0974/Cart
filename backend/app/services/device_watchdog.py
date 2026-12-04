@@ -100,7 +100,7 @@ def clear_device_activity(cart_id: str):
     cart_frame_timestamps.pop(cart_id, None)
     cart_latest_frames.pop(cart_id, None)
 
-async def check_cart_timeouts(db: Session, now: Optional[datetime] = None, timeout_seconds: int = 15) -> List[str]:
+async def check_cart_timeouts(db: Session, now: Optional[datetime] = None, timeout_seconds: int = 7) -> List[str]:
     """
     Check for timed-out cart camera devices and transition them to OFFLINE.
     Returns list of timed out cart IDs.
@@ -253,11 +253,11 @@ async def release_idle_sessions(
     return released_ids
 
 
-async def run_camera_watchdog(check_interval_seconds: int = 2, timeout_seconds: int = 15):
+async def run_camera_watchdog(check_interval_seconds: int = 1, timeout_seconds: int = 7):
     """
     Background watchdog task that maintains cart camera status and releases idle sessions.
-    If an ONLINE cart receives no frames or heartbeats for > timeout_seconds (15s),
-    it transitions to OFFLINE, alerts Admin, and pushes status to Shopper session.
+    If an ONLINE cart receives no frames or heartbeats for > timeout_seconds (7s),
+    it transitions to OFFLINE within ~7-8s, alerts Admin, and pushes status to Shopper session.
     """
     logger.info(f"Cart camera hardware watchdog service started ({timeout_seconds}s timeout).")
     while True:

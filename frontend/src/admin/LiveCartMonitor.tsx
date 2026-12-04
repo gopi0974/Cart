@@ -57,9 +57,9 @@ export const LiveCartMonitor: React.FC = () => {
     };
   }, [selectedCart, modalTab]);
 
-  const fetchCarts = async () => {
+  const fetchCarts = async (force: boolean = false) => {
     try {
-      const data = await api.getAdminCarts();
+      const data = await api.getAdminCarts(force);
       setCarts(data);
     } catch (e) {
       console.error(e);
@@ -127,9 +127,40 @@ export const LiveCartMonitor: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchCarts();
-    const interval = setInterval(fetchCarts, 4000);
-    return () => clearInterval(interval);
+    fetchCarts(false);
+    const interval = setInterval(() => fetchCarts(true), 3000);
+    const unsubscribe = api.subscribeAdminEvents((msg) => {
+      if ((msg.event === 'CART_STATUS_CHANGE' || msg.event === 'CART_CAMERA_STATUS') && msg.data) {
+        const data = msg.data;
+        setCarts((prev) =>
+          prev.map((c) =>
+            c.id === data.cart_id || c.cart_number === data.cart_number
+              ? {
+                  ...c,
+                  camera_status: data.camera_status || c.camera_status,
+                  status: data.status || c.status,
+                  last_seen: data.last_seen || c.last_seen,
+                  frames_per_minute: data.frames_per_minute !== undefined ? data.frames_per_minute : c.frames_per_minute,
+                  last_heartbeat: data.last_heartbeat || c.last_heartbeat,
+                }
+              : c
+          )
+        );
+        setSelectedCart((prev) =>
+          prev && (prev.id === data.cart_id || prev.cart_number === data.cart_number)
+            ? {
+                ...prev,
+                camera_status: data.camera_status || prev.camera_status,
+                status: data.status || prev.status,
+              }
+            : prev
+        );
+      }
+    });
+    return () => {
+      clearInterval(interval);
+      unsubscribe();
+    };
   }, []);
 
   // When selected cart changes, load items if active session exists

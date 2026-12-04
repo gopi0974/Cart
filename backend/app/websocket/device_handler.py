@@ -1863,22 +1863,37 @@ async def handle_device_websocket(
             "server_time": datetime.utcnow().isoformat()
         })
 
-        # 5. Independent Server Ping Loop (15s interval < Render 55s proxy timeout)
-        async def _server_ping_loop(ws: WebSocket, c_num: str):
+        # 5. Fast Server Ping & Dead-Socket Watch Loop (4s ping < 7s watchdog, < Render 55s idle proxy timeout)
+        async def _server_ping_loop(ws: WebSocket, c_id: str):
+            from app.services.device_watchdog import cart_device_last_seen
             try:
                 while True:
-                    await asyncio.sleep(15.0)
+                    await asyncio.sleep(4.0)
                     try:
+                        if ws_manager.device_connections.get(c_id) is not ws:
+                            break
+                        last_seen = cart_device_last_seen.get(c_id)
+                        if last_seen and (datetime.utcnow() - last_seen).total_seconds() > 7.5:
+                            logger.warning(f"[{cart_number}] Stale device WebSocket (>7.5s without activity). Closing.")
+                            try:
+                                await ws.close(code=4008, reason="Device heartbeat timeout")
+                            except Exception:
+                                pass
+                            break
                         if ws.client_state.name == "CONNECTED":
                             await ws.send_text("ping")
                         else:
                             break
                     except Exception:
+                        try:
+                            await ws.close(code=1001, reason="Ping failed")
+                        except Exception:
+                            pass
                         break
             except asyncio.CancelledError:
                 pass
 
-        ping_task = asyncio.create_task(_server_ping_loop(websocket, cart_number))
+        ping_task = asyncio.create_task(_server_ping_loop(websocket, cart_id))
 
         # 6. Receive loop: limits (max frame size 200 KB, rate throttling, busy frame drops)
         MAX_FRAME_CHARS = 200 * 1024 * 2  # base64 representation max
@@ -1956,10 +1971,15 @@ async def handle_device_websocket(
 
                     if event_type == "heartbeat":
                         current_stage = "heartbeat"
+                        was_offline = False
+                        cart_status_now = "IDLE"
+                        hb_time = datetime.utcnow()
                         db_cart = db.query(Cart).filter(Cart.id == cart_id).first()
                         if db_cart:
-                            db_cart.last_heartbeat = datetime.utcnow()
+                            was_offline = db_cart.camera_status != "ONLINE"
+                            db_cart.last_heartbeat = hb_time
                             db_cart.camera_status = "ONLINE"
+                            cart_status_now = db_cart.status
                             if "battery" in payload:
                                 try:
                                     db_cart.battery_level = int(payload["battery"])
@@ -1967,10 +1987,24 @@ async def handle_device_websocket(
                                     pass
                             db.commit()
 
+                        if was_offline:
+                            await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
+                                "cart_id": cart_id,
+                                "cart_number": cart_number,
+                                "camera_status": "ONLINE",
+                                "status": cart_status_now,
+                                "last_heartbeat": hb_time.isoformat(),
+                            })
+                            await ws_manager.broadcast_to_cart(cart_id, "CART_CAMERA_STATUS", {
+                                "cart_id": cart_id,
+                                "camera_status": "ONLINE",
+                                "message": "Cart camera connected.",
+                            })
+
                         await websocket.send_json({
                             "type": "heartbeat_ack",
                             "cart_number": cart_number,
-                            "timestamp": datetime.utcnow().isoformat()
+                            "timestamp": hb_time.isoformat()
                         })
 
                     elif event_type in ("frame", "reference_frame"):
@@ -2147,23 +2181,26 @@ async def handle_device_websocket(
             active_frame_task.cancel()
         if cart:
             try:
-                ws_manager.disconnect_device(cart.id, websocket)
-                clear_device_activity(cart.id)
-                db_cart = db.query(Cart).filter(Cart.id == cart.id).first()
-                if db_cart:
-                    db_cart.camera_status = "OFFLINE"
-                    db.commit()
-                    await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
-                        "cart_id": cart.id,
-                        "cart_number": cart.cart_number,
-                        "camera_status": "OFFLINE",
-                        "status": db_cart.status
-                    })
-                    await ws_manager.broadcast_to_cart(cart.id, "CART_CAMERA_STATUS", {
-                        "cart_id": cart.id,
-                        "camera_status": "OFFLINE",
-                        "message": "Cart camera disconnected."
-                    })
+                removed_active = ws_manager.disconnect_device(cart.id, websocket)
+                # Only mark cart OFFLINE if this closing socket was still the active one;
+                # if a newer socket has already replaced it, do NOT wipe its ONLINE state!
+                if removed_active and cart.id not in ws_manager.device_connections:
+                    clear_device_activity(cart.id)
+                    db_cart = db.query(Cart).filter(Cart.id == cart.id).first()
+                    if db_cart:
+                        db_cart.camera_status = "OFFLINE"
+                        db.commit()
+                        await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
+                            "cart_id": cart.id,
+                            "cart_number": cart.cart_number,
+                            "camera_status": "OFFLINE",
+                            "status": db_cart.status
+                        })
+                        await ws_manager.broadcast_to_cart(cart.id, "CART_CAMERA_STATUS", {
+                            "cart_id": cart.id,
+                            "camera_status": "OFFLINE",
+                            "message": "Cart camera disconnected."
+                        })
             except Exception as ex:
                 logger.error(f"Error updating cart offline status: {ex}")
         if created_db and db:

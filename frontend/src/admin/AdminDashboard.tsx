@@ -24,8 +24,16 @@ export const AdminDashboard: React.FC<Props> = ({ onNavigate }) => {
 
   useEffect(() => {
     loadData(false);
-    const interval = setInterval(() => loadData(false), 5000); // 5s polling for live metrics
-    return () => clearInterval(interval);
+    const interval = setInterval(() => loadData(true), 5000); // 5s polling for live metrics
+    const unsubscribe = api.subscribeAdminEvents((msg) => {
+      if (msg.event === 'CART_STATUS_CHANGE' || msg.event === 'CART_CAMERA_STATUS' || msg.event === 'NEW_ALERT') {
+        loadData(true);
+      }
+    });
+    return () => {
+      clearInterval(interval);
+      unsubscribe();
+    };
   }, []);
 
   return (

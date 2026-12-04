@@ -25,11 +25,17 @@ class ConnectionManager:
                     pass
         self.device_connections[cart_id] = websocket
 
-    def disconnect_device(self, cart_id: str, websocket: WebSocket = None):
-        """Unregister a cart device WebSocket."""
+    def disconnect_device(self, cart_id: str, websocket: WebSocket = None) -> bool:
+        """
+        Unregister a cart device WebSocket.
+        Returns True only if the active socket for cart_id matched and was removed
+        (False when a newer connection has already replaced it).
+        """
         if cart_id in self.device_connections:
             if websocket is None or self.device_connections[cart_id] == websocket:
                 del self.device_connections[cart_id]
+                return True
+        return False
 
     async def close_device_connection(self, cart_id: str, code: int = 4005, reason: str = "Device disconnected"):
         """Explicitly disconnect active camera device for a cart (e.g. on token regeneration or disable)."""

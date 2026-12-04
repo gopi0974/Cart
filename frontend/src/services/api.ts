@@ -1,4 +1,5 @@
 import { CartSession, CartItem, Product, ReceiptData, CartFleetItem, CartRegistrationResult, AdminAlert, ReviewCase } from '../types';
+import { wsRegistry } from './wsRegistry';
 
 export function getApiBaseUrl(): string {
   // Read ONLY from build-time Vite environment variable
@@ -52,6 +53,125 @@ interface CacheEntry<T = any> {
 
 const swrCache = new Map<string, CacheEntry>();
 const inFlightGets = new Map<string, Promise<any>>();
+
+type AdminEventMessage = { event: string; data?: any };
+type AdminEventListener = (msg: AdminEventMessage) => void;
+
+const adminListeners = new Set<AdminEventListener>();
+let adminWs: WebSocket | null = null;
+let adminWsUnregister: (() => void) | null = null;
+let adminWsPingTimer: ReturnType<typeof setInterval> | null = null;
+let adminWsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let adminWsReconnectAttempts = 0;
+
+function stopAdminWs() {
+  if (adminWsPingTimer) {
+    clearInterval(adminWsPingTimer);
+    adminWsPingTimer = null;
+  }
+  if (adminWsReconnectTimer) {
+    clearTimeout(adminWsReconnectTimer);
+    adminWsReconnectTimer = null;
+  }
+  if (adminWsUnregister) {
+    adminWsUnregister();
+    adminWsUnregister = null;
+  }
+  if (adminWs) {
+    try {
+      adminWs.onclose = null;
+      adminWs.close(1000, 'Closed');
+    } catch {}
+    adminWs = null;
+  }
+  adminWsReconnectAttempts = 0;
+}
+
+function patchCachedCartStatus(data: any) {
+  if (!data) return;
+  const cached = swrCache.get('/admin/carts');
+  if (cached && Array.isArray(cached.data)) {
+    const updated = cached.data.map((c: CartFleetItem) =>
+      c.id === data.cart_id || c.cart_number === data.cart_number
+        ? {
+            ...c,
+            camera_status: data.camera_status || c.camera_status,
+            status: data.status || c.status,
+            last_seen: data.last_seen || c.last_seen,
+            frames_per_minute: data.frames_per_minute !== undefined ? data.frames_per_minute : c.frames_per_minute,
+            last_heartbeat: data.last_heartbeat || c.last_heartbeat,
+          }
+        : c
+    );
+    swrCache.set('/admin/carts', { data: updated, timestamp: Date.now() });
+  }
+  invalidateCache(['/admin/overview', '/admin/rules/checklist']);
+}
+
+function ensureAdminWs() {
+  if (typeof window === 'undefined' || adminListeners.size === 0) return;
+  if (adminWs && (adminWs.readyState === WebSocket.OPEN || adminWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  const token = localStorage.getItem('smartcart_admin_token');
+  if (!token) return;
+
+  try {
+    const ws = new WebSocket(`${getWsBaseUrl()}/ws/admin?token=${encodeURIComponent(token)}`);
+    adminWs = ws;
+    adminWsUnregister = wsRegistry.register(ws);
+
+    ws.onopen = () => {
+      adminWsReconnectAttempts = 0;
+      if (adminWsPingTimer) clearInterval(adminWsPingTimer);
+      adminWsPingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send('ping');
+        }
+      }, 15000);
+    };
+
+    ws.onmessage = (event) => {
+      if (event.data === 'pong') return;
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg && msg.event) {
+          if ((msg.event === 'CART_STATUS_CHANGE' || msg.event === 'CART_CAMERA_STATUS') && msg.data) {
+            patchCachedCartStatus(msg.data);
+          } else if (msg.event === 'NEW_ALERT' || msg.event === 'ALERT_RESOLVED') {
+            invalidateCache(['/admin/alerts', '/admin/overview', '/admin/reports']);
+          }
+          adminListeners.forEach((cb) => {
+            try {
+              cb(msg);
+            } catch {}
+          });
+        }
+      } catch {}
+    };
+
+    ws.onclose = () => {
+      if (adminWsPingTimer) {
+        clearInterval(adminWsPingTimer);
+        adminWsPingTimer = null;
+      }
+      if (adminWsUnregister) {
+        adminWsUnregister();
+        adminWsUnregister = null;
+      }
+      if (adminWs === ws) {
+        adminWs = null;
+      }
+      if (adminListeners.size > 0 && localStorage.getItem('smartcart_admin_token')) {
+        const delay = Math.min(1000 * Math.pow(1.5, adminWsReconnectAttempts), 5000);
+        adminWsReconnectAttempts++;
+        adminWsReconnectTimer = setTimeout(ensureAdminWs, delay);
+      }
+    };
+  } catch (e) {
+    console.warn('[SmartCart API] Failed to connect /ws/admin:', e);
+  }
+}
 
 function invalidateCache(prefixes: string[]): void {
   for (const key of Array.from(swrCache.keys())) {
@@ -405,6 +525,7 @@ export const api = {
   },
 
   clearAllCaches(): void {
+    stopAdminWs();
     swrCache.clear();
     inFlightGets.clear();
     if (typeof sessionStorage !== 'undefined') {
@@ -412,6 +533,17 @@ export const api = {
         sessionStorage.clear();
       } catch {}
     }
+  },
+
+  subscribeAdminEvents(listener: AdminEventListener): () => void {
+    adminListeners.add(listener);
+    ensureAdminWs();
+    return () => {
+      adminListeners.delete(listener);
+      if (adminListeners.size === 0) {
+        stopAdminWs();
+      }
+    };
   },
 
   async getSystemHealth(fresh: boolean = false): Promise<{
@@ -549,7 +681,7 @@ export const api = {
   },
 
   async getAdminCarts(force: boolean = false): Promise<CartFleetItem[]> {
-    return cachedGet<CartFleetItem[]>('/admin/carts', { ttlMs: 3000, force });
+    return cachedGet<CartFleetItem[]>('/admin/carts', { ttlMs: 1000, force });
   },
 
   async getCartCameraPreview(cartId: string): Promise<{

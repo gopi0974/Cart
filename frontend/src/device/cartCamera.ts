@@ -274,6 +274,12 @@ export class CartCameraManager {
       };
 
       this.ws.onmessage = (event) => {
+        if (event.data === 'ping') {
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send('pong');
+          }
+          return;
+        }
         try {
           const data = JSON.parse(event.data);
 
@@ -281,11 +287,11 @@ export class CartCameraManager {
             this.config.onStatusChange('ONLINE');
             this.config.onLog(`Cart camera authenticated! Cart: ${data.cart_number} (ID: ${data.cart_id})`, 'success');
 
-            // Start 5-second heartbeats
+            // Start 2.5-second heartbeats (well under 7s server watchdog)
             if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
             this.heartbeatInterval = setInterval(() => {
               this.sendHeartbeat();
-            }, 5000);
+            }, 2500);
 
             // Send initial frame immediately on connect
             this.sendFramePayload(false);

@@ -580,3 +580,39 @@ def test_device_concurrent_heartbeat_and_frame_session_isolation():
             assert len(observed_db_args) == 1
             assert observed_db_args[0] is None
 
+
+def test_device_reconnect_does_not_overwrite_online_with_offline():
+    """When a new device socket replaces an older one, the older socket closing must NOT mark cart OFFLINE."""
+    client = TestClient(app)
+    with client.websocket_connect("/ws/device") as ws1:
+        ws1.send_text(json.dumps({"type": "auth", "token": RAW_DEVICE_TOKEN}))
+        assert json.loads(ws1.receive_text())["type"] == "auth_ok"
+
+        with client.websocket_connect("/ws/device") as ws2:
+            ws2.send_text(json.dumps({"type": "auth", "token": RAW_DEVICE_TOKEN}))
+            assert json.loads(ws2.receive_text())["type"] == "auth_ok"
+
+            # Drain ws1 (replaced by ws2) and verify cart stays ONLINE
+            try:
+                ws1.close()
+            except Exception:
+                pass
+
+            db = TestingSessionLocal()
+            try:
+                db_cart = db.query(Cart).filter(Cart.id == "cart-003-test-id").first()
+                assert db_cart.camera_status == "ONLINE"
+            finally:
+                db.close()
+
+            ws2.send_text(json.dumps({"type": "heartbeat", "battery": 95}))
+            assert json.loads(ws2.receive_text())["type"] == "heartbeat_ack"
+
+    # After ws2 cleanly closes, cart transitions OFFLINE
+    db = TestingSessionLocal()
+    try:
+        db_cart = db.query(Cart).filter(Cart.id == "cart-003-test-id").first()
+        assert db_cart.camera_status == "OFFLINE"
+    finally:
+        db.close()
+

@@ -6,8 +6,7 @@ import {
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { CartFleetItem, CartRegistrationResult } from '../types';
-import { api, getWsBaseUrl } from '../services/api';
-import { wsRegistry } from '../services/wsRegistry';
+import { api } from '../services/api';
 import { VerificationTraceView } from './VerificationTraceView';
 
 export const CartFleetView: React.FC = () => {
@@ -42,9 +41,9 @@ export const CartFleetView: React.FC = () => {
   const [editIsEnabled, setEditIsEnabled] = useState(true);
   const [saveLoading, setSaveLoading] = useState(false);
 
-  const fetchCarts = async () => {
+  const fetchCarts = async (force: boolean = false) => {
     try {
-      const data = await api.getAdminCarts();
+      const data = await api.getAdminCarts(force);
       setCarts(data);
 
       // Auto-suggest next cart number
@@ -84,54 +83,37 @@ export const CartFleetView: React.FC = () => {
   };
 
   useEffect(() => {
-    fetchCarts();
+    fetchCarts(false);
 
-    // 1. Periodic poll every 3.5s to ensure UI is never stale
+    // 1. Periodic poll every 3s as fallback while forcing fresh server status
     const pollTimer = setInterval(() => {
-      fetchCarts();
-    }, 3500);
+      fetchCarts(true);
+    }, 3000);
 
-    // 2. Real-time fleet WebSocket connection (authenticated with staff JWT token)
-    let ws: WebSocket | null = null;
-    let unregisterWs: (() => void) | null = null;
-    const adminToken = localStorage.getItem('smartcart_admin_token');
-    if (!adminToken) {
-      console.warn('[CartFleetView] No staff admin token found; skipping /ws/admin connection.');
-    } else {
-      try {
-        ws = new WebSocket(`${getWsBaseUrl()}/ws/admin?token=${encodeURIComponent(adminToken)}`);
-        unregisterWs = wsRegistry.register(ws);
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data);
-          if ((msg.event === 'CART_STATUS_CHANGE' || msg.event === 'CART_CAMERA_STATUS') && msg.data) {
-            const data = msg.data;
-            setCarts((prev) =>
-              prev.map((c) =>
-                c.id === data.cart_id || c.cart_number === data.cart_number
-                  ? {
-                      ...c,
-                      camera_status: data.camera_status || c.camera_status,
-                      status: data.status || c.status,
-                      last_seen: data.last_seen || c.last_seen,
-                      frames_per_minute: data.frames_per_minute !== undefined ? data.frames_per_minute : c.frames_per_minute,
-                      last_heartbeat: data.last_heartbeat || c.last_heartbeat
-                    }
-                  : c
-              )
-            );
-          }
-        } catch {}
-      };
-      } catch (e) {
-        console.warn('Failed to connect to admin fleet WebSocket:', e);
+    // 2. Real-time auto-reconnecting fleet WebSocket subscription (<100ms status transitions)
+    const unsubscribe = api.subscribeAdminEvents((msg) => {
+      if ((msg.event === 'CART_STATUS_CHANGE' || msg.event === 'CART_CAMERA_STATUS') && msg.data) {
+        const data = msg.data;
+        setCarts((prev) =>
+          prev.map((c) =>
+            c.id === data.cart_id || c.cart_number === data.cart_number
+              ? {
+                  ...c,
+                  camera_status: data.camera_status || c.camera_status,
+                  status: data.status || c.status,
+                  last_seen: data.last_seen || c.last_seen,
+                  frames_per_minute: data.frames_per_minute !== undefined ? data.frames_per_minute : c.frames_per_minute,
+                  last_heartbeat: data.last_heartbeat || c.last_heartbeat
+                }
+              : c
+          )
+        );
       }
-    }
+    });
 
     return () => {
       clearInterval(pollTimer);
-      if (unregisterWs) unregisterWs();
-      if (ws) ws.close();
+      unsubscribe();
     };
   }, []);
 
