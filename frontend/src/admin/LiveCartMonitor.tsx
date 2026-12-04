@@ -32,7 +32,8 @@ export const LiveCartMonitor: React.FC = () => {
   } | null>(null);
 
   useEffect(() => {
-    if (!selectedCart || modalTab !== 'CAMERA') {
+    const selectedCartId = selectedCart?.id;
+    if (!selectedCartId || modalTab !== 'CAMERA') {
       setLivePreview(null);
       return;
     }
@@ -40,7 +41,7 @@ export const LiveCartMonitor: React.FC = () => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const loadFrame = async () => {
       try {
-        const res = await api.getCartCameraPreview(selectedCart.id);
+        const res = await api.getCartCameraPreview(selectedCartId);
         if (mounted) setLivePreview(res);
       } catch (e) {
         console.error('Failed to load live camera preview:', e);
@@ -55,7 +56,7 @@ export const LiveCartMonitor: React.FC = () => {
       mounted = false;
       if (timer) clearTimeout(timer);
     };
-  }, [selectedCart, modalTab]);
+  }, [selectedCart?.id, modalTab]);
 
   const fetchCarts = async (force: boolean = false) => {
     try {

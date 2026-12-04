@@ -119,7 +119,8 @@ export const CartFleetView: React.FC = () => {
 
   // Poll camera preview while Test Camera modal is open
   useEffect(() => {
-    if (!testingCameraCart) {
+    const testingCartId = testingCameraCart?.id;
+    if (!testingCartId) {
       setCameraPreviewData(null);
       return;
     }
@@ -129,7 +130,7 @@ export const CartFleetView: React.FC = () => {
 
     const loadPreview = async () => {
       try {
-        const data = await api.getCartCameraPreview(testingCameraCart.id);
+        const data = await api.getCartCameraPreview(testingCartId);
         if (isMounted) {
           setCameraPreviewData(data);
         }
@@ -157,7 +158,7 @@ export const CartFleetView: React.FC = () => {
       isMounted = false;
       if (timer) clearTimeout(timer);
     };
-  }, [testingCameraCart]);
+  }, [testingCameraCart?.id]);
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();

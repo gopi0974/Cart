@@ -94,11 +94,12 @@ def get_latest_frame(cart_id: str) -> Optional[dict]:
     """Retrieve latest in-memory preview frame for staff camera verification."""
     return cart_latest_frames.get(cart_id)
 
-def clear_device_activity(cart_id: str):
+def clear_device_activity(cart_id: str, clear_preview: bool = True):
     """Remove cart device activity and rolling metrics when disconnected."""
     cart_device_last_seen.pop(cart_id, None)
     cart_frame_timestamps.pop(cart_id, None)
-    cart_latest_frames.pop(cart_id, None)
+    if clear_preview:
+        cart_latest_frames.pop(cart_id, None)
 
 async def check_cart_timeouts(db: Session, now: Optional[datetime] = None, timeout_seconds: int = 18) -> List[str]:
     """
@@ -124,8 +125,8 @@ async def check_cart_timeouts(db: Session, now: Optional[datetime] = None, timeo
                 cart.camera_status = "OFFLINE"
                 db.commit()
 
-                # Clear rolling preview
-                clear_device_activity(cart.id)
+                # Clear rolling rate metrics (keep last preview frame briefly across transient reconnects)
+                clear_device_activity(cart.id, clear_preview=False)
                 ws_manager.disconnect_device(cart.id)
 
                 # Broadcast status change to Admin portal

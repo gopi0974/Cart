@@ -2264,7 +2264,7 @@ async def handle_device_websocket(
                 # Only mark cart OFFLINE if this closing socket was still the active one;
                 # if a newer socket has already replaced it, do NOT wipe its ONLINE state!
                 if removed_active and cart_id not in ws_manager.device_connections:
-                    clear_device_activity(cart_id)
+                    clear_device_activity(cart_id, clear_preview=False)
                     offline_status = None
                     with open_ws_db_session(websocket) as disc_db:
                         db_cart = disc_db.query(Cart).filter(Cart.id == cart_id).first()
