@@ -1400,6 +1400,7 @@ export const Guided360ScanView: React.FC<Props> = ({ product, onComplete, onPrev
 
         if (job.status === 'ENROLLED') {
           clearInterval(interval);
+          api.invalidateCaches(['/products', '/admin/system-health', '/admin/model-health', '/vision/active-jobs']);
           setEnrollmentStats({
             real_frames_saved: job.total,
             total_embeddings_stored: job.done,

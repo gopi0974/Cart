@@ -13,11 +13,14 @@ interface Props {
 }
 
 export const PreviewTestView: React.FC<Props> = ({ initialProduct, onBackToCatalog }) => {
-  const cachedProds = api.peekCache<Product[]>('/products');
-  const [products, setProducts] = useState<Product[]>(cachedProds || []);
-  const [selectedBarcode, setSelectedBarcode] = useState<string>(
-    initialProduct?.barcode || (cachedProds && cachedProds.length > 0 ? cachedProds[0].barcode : '')
-  );
+  const cachedEnrolled = (api.peekCache<Product[]>('/products') || []).filter((p) => p.has_embeddings);
+  const [products, setProducts] = useState<Product[]>(cachedEnrolled);
+  const [selectedBarcode, setSelectedBarcode] = useState<string>(() => {
+    if (initialProduct && (initialProduct.has_embeddings || cachedEnrolled.some((p) => p.barcode === initialProduct.barcode))) {
+      return initialProduct.barcode;
+    }
+    return cachedEnrolled.length > 0 ? cachedEnrolled[0].barcode : '';
+  });
   const [testResult, setTestResult] = useState<any>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
@@ -30,13 +33,16 @@ export const PreviewTestView: React.FC<Props> = ({ initialProduct, onBackToCatal
   useEffect(() => {
     let active = true;
 
-    api.getProducts().then((prods) => {
+    api.getProducts(undefined, undefined, Boolean(initialProduct)).then((prods) => {
       if (!active) return;
-      setProducts(prods);
-      if (initialProduct) {
+      const enrolled = prods.filter((p) => p.has_embeddings);
+      setProducts(enrolled);
+      if (initialProduct && enrolled.some((p) => p.barcode === initialProduct.barcode)) {
         setSelectedBarcode(initialProduct.barcode);
-      } else if (prods.length > 0) {
-        setSelectedBarcode(prods[0].barcode);
+      } else {
+        setSelectedBarcode((prev) =>
+          enrolled.some((p) => p.barcode === prev) ? prev : enrolled[0]?.barcode || ''
+        );
       }
     }).catch(console.error);
 
@@ -158,6 +164,7 @@ export const PreviewTestView: React.FC<Props> = ({ initialProduct, onBackToCatal
     onBackToCatalog();
   };
 
+  const selectedProduct = products.find((p) => p.barcode === selectedBarcode) || null;
   const topMatches = testResult?.top_matches || [];
 
   return (
@@ -234,8 +241,8 @@ export const PreviewTestView: React.FC<Props> = ({ initialProduct, onBackToCatal
           <div className="relative z-10 text-center">
             <button
               onClick={runRecognitionTest}
-              disabled={isTesting}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold py-3 px-6 rounded-2xl shadow-lg shadow-emerald-600/30 text-xs active:scale-95 transition-all inline-flex items-center gap-2"
+              disabled={isTesting || products.length === 0}
+              className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold py-3 px-6 rounded-2xl shadow-lg shadow-emerald-600/30 text-xs active:scale-95 transition-all inline-flex items-center gap-2"
             >
               <Eye className="w-4 h-4" />
               {isTesting ? 'Extracting Vector & Matching...' : 'Test Recognition Now'}
@@ -247,20 +254,53 @@ export const PreviewTestView: React.FC<Props> = ({ initialProduct, onBackToCatal
         <div className="bg-white dark:bg-[#131B2E] border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-sm space-y-4 flex flex-col justify-between">
           <div className="space-y-4">
             <div>
-              <label className="block text-xs font-semibold text-slate-500 uppercase mb-1">
-                Expected Product for Verification
-              </label>
-              <select
-                value={selectedBarcode}
-                onChange={(e) => setSelectedBarcode(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 text-xs rounded-xl p-3 focus:outline-none font-semibold font-mono"
-              >
-                {products.map((p) => (
-                  <option key={p.barcode} value={p.barcode}>
-                    {p.name} ({p.barcode})
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-500 uppercase">
+                  Enrolled Product for Verification
+                </label>
+                <span className="text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                  {products.length} enrolled
+                </span>
+              </div>
+              {products.length > 0 ? (
+                <>
+                  <select
+                    value={selectedBarcode}
+                    onChange={(e) => setSelectedBarcode(e.target.value)}
+                    className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 text-xs rounded-xl p-3 focus:outline-none font-semibold font-mono"
+                  >
+                    {products.map((p) => (
+                      <option key={p.id || p.barcode} value={p.barcode}>
+                        {p.name} ({p.barcode})
+                      </option>
+                    ))}
+                  </select>
+                  {selectedProduct && (
+                    <div className="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 dark:text-white truncate">
+                          {selectedProduct.name}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono truncate">
+                          {selectedProduct.brand} • {selectedProduct.category} • {selectedProduct.weight_grams}g
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="font-bold font-mono text-slate-900 dark:text-white">
+                          ₹{Number(selectedProduct.price || 0).toFixed(2)}
+                        </div>
+                        <span className="inline-block mt-0.5 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">
+                          360° Enrolled
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-300">
+                  No 360° enrolled products found yet. Complete a 360° Vision Scan for a product before testing recognition.
+                </div>
+              )}
             </div>
 
             {testResult ? (
