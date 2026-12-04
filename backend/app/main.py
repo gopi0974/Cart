@@ -1,5 +1,4 @@
 import os
-import uuid
 import time
 import json
 import asyncio
@@ -31,7 +30,8 @@ from app.ai.feature_extractor import (
 )
 
 # API Routers
-from app.api.v1.auth import router as auth_router
+from app.api.v1.auth import router as auth_router, get_current_user
+from app.utils.sanitization import sanitize_secrets, SanitizingLogFilter
 from app.api.v1.shopper import router as shopper_router
 from app.api.v1.products import router as products_router
 from app.api.v1.admin import router as admin_router
@@ -150,9 +150,6 @@ app.include_router(shopper_router, prefix=settings.API_V1_STR)
 app.include_router(products_router, prefix=settings.API_V1_STR)
 app.include_router(admin_router, prefix=settings.API_V1_STR)
 app.include_router(vision_router, prefix=settings.API_V1_STR)
-
-from app.utils.sanitization import sanitize_secrets, SanitizingLogFilter
-from app.api.v1.auth import get_current_user
 
 # Attach secret sanitization filter to root and uvicorn logging handlers
 _sanitizing_filter = SanitizingLogFilter()

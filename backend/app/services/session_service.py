@@ -241,7 +241,7 @@ class SessionService:
             if itm.status == "PENDING":
                 has_unverified = True
                 p_reason = SessionService.compute_pending_reason(db, cart, itm)
-                setattr(itm, "pending_reason", p_reason)
+                itm.pending_reason = p_reason
 
                 elapsed_sec = (datetime.utcnow() - itm.scanned_at).total_seconds() if itm.scanned_at else 0
                 if elapsed_sec > 15:

@@ -571,7 +571,7 @@ class CartStateMachine:
         assigned_regions: set[str] = set()
 
         th_low = threshold_low if threshold_low is not None else float(getattr(settings, "CONFIDENCE_LOW", 0.65))
-        for score, itm, reg in scored_pairs:
+        for _score, itm, reg in scored_pairs:
             if itm.item_id in assigned_items or reg.region_id in assigned_regions:
                 continue
             # Must meet minimum threshold to consider matched

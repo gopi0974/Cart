@@ -243,7 +243,28 @@ def test_judging_takes_5s_and_heartbeat_is_answered():
             auth_ack = _receive_json_handling_pings(ws, timeout=5.0)
             assert auth_ack.get("type") == "auth_ok"
 
-            # 2. Send frame that triggers 5-second slow judgement
+            # 1b. Establish empty-cart reference and satisfy 2-frame stabilization gate
+            ws.send_text(json.dumps({
+                "type": "reference_frame",
+                "data": frame_b64,
+            }))
+            ref_ack = _receive_json_handling_pings(ws, timeout=5.0)
+            assert ref_ack.get("type") == "reference_ack"
+            time.sleep(0.1)
+
+            ws.send_text(json.dumps({
+                "type": "frame",
+                "data": frame_b64,
+                "motion": False,
+                "hand_present": False,
+                "face_present": False,
+                "timestamp": time.time()
+            }))
+            stab_msg = _receive_json_handling_pings(ws, timeout=5.0)
+            assert stab_msg.get("type") == "vision_status"
+            time.sleep(0.25)
+
+            # 2. Send steady frame that triggers 5-second slow judgement
             t_frame_start = time.time()
             ws.send_text(json.dumps({
                 "type": "frame",

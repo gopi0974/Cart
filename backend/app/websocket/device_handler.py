@@ -16,7 +16,6 @@ from app.models.alert import Alert
 from app.models.transaction import AuditLog
 from app.websocket.manager import ws_manager
 from app.services.session_service import SessionService
-import os
 import time
 from app.config import settings
 from app.ai.verification_engine import verification_engine
@@ -471,7 +470,7 @@ def _run_sync_judgement(
                     except Exception as exp_err:
                         logger.warning(f"[{cart_number}] Expanded crop extraction failed: {exp_err}")
 
-        for stored_snap, det_reg, sim in full_match.matched_pairs:
+        for stored_snap, det_reg, _sim in full_match.matched_pairs:
             if stored_snap.item_id in expanded_touching_item_ids:
                 continue
             for itm in verified_items:

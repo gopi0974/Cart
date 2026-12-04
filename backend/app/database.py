@@ -16,7 +16,7 @@ Base = declarative_base()
 
 if settings.DATABASE_URL:
     is_sqlite = settings.DATABASE_URL.startswith("sqlite")
-    connect_args = {"check_same_thread": False} if is_sqlite else {}
+    connect_args = {"check_same_thread": False} if is_sqlite else {"connect_timeout": 10}
 
     engine_kwargs = {
         "connect_args": connect_args,
