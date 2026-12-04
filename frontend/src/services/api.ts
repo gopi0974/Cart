@@ -1,6 +1,29 @@
 import { CartSession, CartItem, Product, ReceiptData, CartFleetItem, CartRegistrationResult, AdminAlert, ReviewCase } from '../types';
 import { wsRegistry } from './wsRegistry';
 
+let activeShopperSessionId: string | null = null;
+let activeShopperSessionToken: string | null = null;
+
+function setShopperSessionAuthState(sessionId: string | null, sessionToken: string | null | undefined) {
+  activeShopperSessionId = sessionId;
+  activeShopperSessionToken = sessionToken || null;
+  if (typeof window !== 'undefined') {
+    try {
+      if (sessionId) {
+        localStorage.setItem('smartcart_session_id', sessionId);
+      }
+      if (sessionToken) {
+        localStorage.setItem('smartcart_session_token', sessionToken);
+      }
+    } catch {}
+  }
+}
+
+function clearShopperSessionAuthState() {
+  activeShopperSessionId = null;
+  activeShopperSessionToken = null;
+}
+
 export function getApiBaseUrl(): string {
   // Read ONLY from build-time Vite environment variable
   const envApi = (import.meta as any).env?.VITE_API_URL || (import.meta as any).env?.NEXT_PUBLIC_API_URL;
@@ -224,12 +247,28 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retries =
     ? `${baseUrl.replace(/\/api\/v1$/, '')}/health`
     : `${baseUrl}${endpoint}`;
 
+  const isShopperEndpoint = endpoint.startsWith('/shopper/');
   const adminToken = typeof window !== 'undefined' ? localStorage.getItem('smartcart_admin_token') : null;
-  const sessionToken = typeof window !== 'undefined' ? localStorage.getItem('smartcart_session_token') : null;
+  let sessionToken = typeof window !== 'undefined' ? localStorage.getItem('smartcart_session_token') : null;
+  if (!sessionToken && isShopperEndpoint && activeShopperSessionToken) {
+    const idMatch = endpoint.match(/^\/shopper\/([^/?]+)/);
+    if (!idMatch || !activeShopperSessionId || idMatch[1] === activeShopperSessionId) {
+      sessionToken = activeShopperSessionToken;
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('smartcart_session_token', activeShopperSessionToken);
+          if (activeShopperSessionId) {
+            localStorage.setItem('smartcart_session_id', activeShopperSessionId);
+          }
+        } catch {}
+      }
+    }
+  }
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
   const headers: Record<string, string> = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
-    ...(adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {}),
+    ...(!isShopperEndpoint && adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {}),
+    ...(isShopperEndpoint && !sessionToken && adminToken ? { 'Authorization': `Bearer ${adminToken}` } : {}),
     ...(sessionToken ? { 'X-Session-Token': sessionToken } : {}),
     ...(options.headers as Record<string, string> || {}),
   };
@@ -270,8 +309,18 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retries =
           detail: errorDetail || '(none)',
         });
 
-        // 1. HTTP 401: Unauthorized / Session expired -> Send admin to login
+        // 1. HTTP 401: Separate shopper cart session auth from admin JWT session expiration
         if (response.status === 401) {
+          if (isShopperEndpoint) {
+            const cleanDetail = (errorDetail || 'Cart session expired or unauthorized. Please re-pair with your cart.').replace(/https?:\/\/[^\s'"]+/g, 'server');
+            if (typeof window !== 'undefined' && !endpoint.startsWith('/shopper/pair') && !endpoint.startsWith('/shopper/connect')) {
+              window.dispatchEvent(new CustomEvent('smartcart:shopper-session-invalid', { detail: cleanDetail }));
+            }
+            const err: FriendlyApiError = new Error(cleanDetail);
+            err.statusCode = 401;
+            err.isWakingUp = false;
+            throw err;
+          }
           if (typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('smartcart:session-expired'));
           }
@@ -279,6 +328,18 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retries =
           err.statusCode = 401;
           err.isWakingUp = false;
           throw err;
+        }
+
+        if (
+          isShopperEndpoint &&
+          typeof window !== 'undefined' &&
+          !endpoint.startsWith('/shopper/pair') &&
+          !endpoint.startsWith('/shopper/connect') &&
+          !endpoint.endsWith('/receipt') &&
+          (response.status === 403 || (response.status === 404 && /session not found/i.test(errorDetail)))
+        ) {
+          const cleanDetail = (errorDetail || 'Your cart session is no longer active. Please pair with the cart again.').replace(/https?:\/\/[^\s'"]+/g, 'server');
+          window.dispatchEvent(new CustomEvent('smartcart:shopper-session-invalid', { detail: cleanDetail }));
         }
 
         // 2. HTTP 500: Internal server error (never say server is waking up)
@@ -433,21 +494,41 @@ export const api = {
         signature: signature,
       };
     }
-    return request<CartSession>('/shopper/pair', {
+    const sess = await request<CartSession>('/shopper/pair', {
       method: 'POST',
       body: JSON.stringify(body),
     });
+    if (sess?.id && sess?.session_token) {
+      setShopperSessionAuthState(sess.id, sess.session_token);
+    }
+    return sess;
   },
 
   async connectViaQR(cartNumber: string, sig?: string, phone?: string): Promise<CartSession> {
     const params = new URLSearchParams({ cart: cartNumber });
     if (sig) params.append('sig', sig);
     if (phone) params.append('phone', phone);
-    return request<CartSession>(`/shopper/connect?${params.toString()}`);
+    const sess = await request<CartSession>(`/shopper/connect?${params.toString()}`);
+    if (sess?.id && sess?.session_token) {
+      setShopperSessionAuthState(sess.id, sess.session_token);
+    }
+    return sess;
   },
 
   async getSession(sessionId: string): Promise<CartSession> {
-    return request<CartSession>(`/shopper/${sessionId}`);
+    const sess = await request<CartSession>(`/shopper/${sessionId}`);
+    if (sess?.id && sess?.session_token) {
+      setShopperSessionAuthState(sess.id, sess.session_token);
+    }
+    return sess;
+  },
+
+  setShopperSessionAuth(sessionId: string | null, sessionToken: string | null | undefined): void {
+    setShopperSessionAuthState(sessionId, sessionToken);
+  },
+
+  clearShopperSessionAuth(): void {
+    clearShopperSessionAuthState();
   },
 
   async scanItem(sessionId: string, barcode: string): Promise<CartItem> {

@@ -28,35 +28,71 @@ export const ShopperApp: React.FC = () => {
   };
 
   // Restore session from localStorage ONLY if still ACTIVE on the server
+  // Skip if landing on a fresh QR connect link (?cart=...&sig=...) so stale cleanup never wipes the newly paired token
   useEffect(() => {
+    let cancelled = false;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('cart') && (params.get('sig') || params.get('token'))) {
+      return;
+    }
+
     const savedSessionId = localStorage.getItem('smartcart_session_id');
     const savedSessionToken = localStorage.getItem('smartcart_session_token');
     if (savedSessionId && savedSessionToken) {
+      api.setShopperSessionAuth(savedSessionId, savedSessionToken);
       api.getSession(savedSessionId)
         .then((sess) => {
+          if (cancelled) return;
           if (sess.status === 'ACTIVE') {
             setActiveSession(sess);
           } else {
-            // Never auto-resume ended or abandoned sessions
-            localStorage.removeItem('smartcart_session_id');
-            localStorage.removeItem('smartcart_session_token');
-            sessionStorage.removeItem('smartcart_session_id');
-            sessionStorage.removeItem('smartcart_session_token');
+            // Never auto-resume ended or abandoned sessions; only purge if still matching this stale ID
+            if (localStorage.getItem('smartcart_session_id') === savedSessionId) {
+              localStorage.removeItem('smartcart_session_id');
+              localStorage.removeItem('smartcart_session_token');
+              sessionStorage.removeItem('smartcart_session_id');
+              sessionStorage.removeItem('smartcart_session_token');
+              api.clearShopperSessionAuth();
+            }
             if (sess.status === 'COMPLETED') {
               api.getReceipt(sess.id).then(setReceipt).catch(() => {});
             }
           }
         })
-        .catch(() => {
-          localStorage.removeItem('smartcart_session_id');
-          localStorage.removeItem('smartcart_session_token');
-          sessionStorage.removeItem('smartcart_session_id');
-          sessionStorage.removeItem('smartcart_session_token');
+        .catch((err: any) => {
+          if (cancelled) return;
+          // Only purge stored keys on explicit auth/not-found errors, never on transient wake-up/network timeouts
+          const code = err?.statusCode;
+          if ((code === 401 || code === 403 || code === 404) && localStorage.getItem('smartcart_session_id') === savedSessionId) {
+            localStorage.removeItem('smartcart_session_id');
+            localStorage.removeItem('smartcart_session_token');
+            sessionStorage.removeItem('smartcart_session_id');
+            sessionStorage.removeItem('smartcart_session_token');
+            api.clearShopperSessionAuth();
+          }
         });
-    } else {
+    } else if (savedSessionId && !savedSessionToken) {
+      localStorage.removeItem('smartcart_session_id');
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Return shopper to cart pairing if their cart session genuinely expired/ended on the server
+  useEffect(() => {
+    const handleShopperInvalid = () => {
+      wsRegistry.closeAll();
       localStorage.removeItem('smartcart_session_id');
       localStorage.removeItem('smartcart_session_token');
-    }
+      sessionStorage.removeItem('smartcart_session_id');
+      sessionStorage.removeItem('smartcart_session_token');
+      api.clearShopperSessionAuth();
+      setActiveSession(null);
+    };
+    window.addEventListener('smartcart:shopper-session-invalid', handleShopperInvalid);
+    return () => window.removeEventListener('smartcart:shopper-session-invalid', handleShopperInvalid);
   }, []);
 
   // Auto-dismiss "You left Cart N" notification after 4 seconds
@@ -72,10 +108,7 @@ export const ShopperApp: React.FC = () => {
     setLeftCartNotification(null);
     setActiveSession(session);
     setReceipt(null);
-    localStorage.setItem('smartcart_session_id', session.id);
-    if (session.session_token) {
-      localStorage.setItem('smartcart_session_token', session.session_token);
-    }
+    api.setShopperSessionAuth(session.id, session.session_token);
   };
 
   const handleDisconnect = async () => {
@@ -95,6 +128,7 @@ export const ShopperApp: React.FC = () => {
     wsRegistry.closeAll();
 
     // 3. Purge every stored session key
+    api.clearShopperSessionAuth();
     localStorage.removeItem('smartcart_session_id');
     localStorage.removeItem('smartcart_session_token');
     sessionStorage.removeItem('smartcart_session_id');
@@ -118,6 +152,7 @@ export const ShopperApp: React.FC = () => {
       const rec = await api.getReceipt(activeSession.id);
       setReceipt(rec);
       setActiveSession(null);
+      api.clearShopperSessionAuth();
       localStorage.removeItem('smartcart_session_id');
       localStorage.removeItem('smartcart_session_token');
     } catch (e) {
@@ -129,6 +164,7 @@ export const ShopperApp: React.FC = () => {
     setActiveSession(null);
     setReceipt(null);
     setLeftCartNotification(null);
+    api.clearShopperSessionAuth();
     localStorage.removeItem('smartcart_session_id');
     localStorage.removeItem('smartcart_session_token');
   };

@@ -36,6 +36,13 @@ export const ActiveCartView: React.FC<Props> = ({ session: initialSession, onDis
 
   const { t } = useTranslation();
 
+  // Keep session token synced in memory and localStorage whenever active session updates
+  useEffect(() => {
+    if (session?.id && session?.session_token) {
+      api.setShopperSessionAuth(session.id, session.session_token);
+    }
+  }, [session.id, session.session_token]);
+
   // Restore pending removal state across page refresh
   useEffect(() => {
     if (!session.items) return;
@@ -344,6 +351,9 @@ export const ActiveCartView: React.FC<Props> = ({ session: initialSession, onDis
         await refreshSession();
       } catch (err: any) {
         audioFeedback.playWarning();
+        if (err?.statusCode === 401 || err?.statusCode === 403 || (err?.statusCode === 404 && /session/i.test(err?.message || ''))) {
+          setScannerOpen(false);
+        }
         // Propagate error to modal for explicit mismatch message
         throw new Error(err.message || `This barcode does not match the item you are removing.`);
       }
@@ -366,7 +376,10 @@ export const ActiveCartView: React.FC<Props> = ({ session: initialSession, onDis
         // Background refresh to sync calculated totals without blocking scanner completion
         refreshSession().catch(() => {});
       } catch (err: any) {
-        throw new Error(err.message || `Product not found (barcode ${barcode})`);
+        if (err?.statusCode === 401 || err?.statusCode === 403 || (err?.statusCode === 404 && /session/i.test(err?.message || ''))) {
+          setScannerOpen(false);
+        }
+        throw err instanceof Error ? err : new Error(err?.message || `Product not found (barcode ${barcode})`);
       }
     }
   };
