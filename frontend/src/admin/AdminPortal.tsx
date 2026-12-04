@@ -327,7 +327,7 @@ export const AdminPortal: React.FC = () => {
     return () => window.removeEventListener('smartcart:session-expired', handleExpiredEvent);
   }, []);
 
-  const fetchHealth = async (fresh: boolean = false) => {
+  const fetchHealth = async (fresh: boolean = false): Promise<boolean> => {
     try {
       const data = authUser
         ? await api.getSystemHealth(fresh).catch((e) => {
@@ -337,26 +337,41 @@ export const AdminPortal: React.FC = () => {
         : await api.checkHealth();
       setHealthData(data);
       setBackendStatus('CONNECTED');
+      return true;
     } catch (err: any) {
       if (err?.statusCode === 401) {
         handleLogout('Session expired');
-        return;
+        return false;
       }
       if (err?.isWakingUp) {
         setBackendStatus('WAKING_UP');
       } else {
         setBackendStatus('OFFLINE');
       }
+      return false;
     }
   };
 
   useEffect(() => {
-    fetchHealth(false);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
     if (authUser) {
       api.prefetchAdminWorkspace();
     }
-    const interval = setInterval(() => fetchHealth(false), 30000);
-    return () => clearInterval(interval);
+
+    const poll = async () => {
+      const ok = await fetchHealth(false);
+      if (cancelled) return;
+      // Retry quickly every 3s while server is waking up/offline, then settle to 30s
+      timer = setTimeout(poll, ok ? 30000 : 3000);
+    };
+
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [authUser]);
 
   const toggleDarkMode = () => {

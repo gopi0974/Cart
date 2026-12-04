@@ -215,7 +215,7 @@ async function cachedGet<T>(
   return fetchPromise;
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}, retries = 3): Promise<T> {
+async function request<T>(endpoint: string, options: RequestInit = {}, retries = 7): Promise<T> {
   const isFullUrl = endpoint.startsWith('http://') || endpoint.startsWith('https://');
   const baseUrl = getApiBaseUrl();
   const url = isFullUrl
@@ -292,8 +292,9 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retries =
         // 3. Genuine wake-up situations on Render free tier (502, 503, 504)
         if ([502, 503, 504].includes(response.status)) {
           if (attempt < retries) {
-            console.warn(`[SmartCart API] Server waking up (${response.status}) on ${endpoint}, retrying ${attempt}/${retries}...`);
-            await new Promise((r) => setTimeout(r, attempt * 1500));
+            const delayMs = Math.min(attempt * 1500, 5000);
+            console.warn(`[SmartCart API] Server waking up (${response.status}) on ${endpoint}, retrying ${attempt}/${retries} in ${delayMs}ms...`);
+            await new Promise((r) => setTimeout(r, delayMs));
             continue;
           }
           const wakeErr: FriendlyApiError = new Error('Starting the cart server, this can take up to a minute... Please tap Retry.');
@@ -340,11 +341,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retries =
         throw timeoutErr;
       }
 
-      // Transient network failure while waking up
+      // Transient network failure while waking up (skip retries if browser is clearly offline)
       const isFetchFailure = err.name === 'TypeError' || err.message === 'Failed to fetch';
-      if (isFetchFailure && attempt < retries) {
-        console.warn(`[SmartCart API] Network attempt ${attempt}/${retries} failed on ${endpoint}, retrying in ${attempt * 1.5}s...`);
-        await new Promise((r) => setTimeout(r, attempt * 1500));
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (isFetchFailure && isOnline && attempt < retries) {
+        const delayMs = Math.min(attempt * 1500, 5000);
+        console.warn(`[SmartCart API] Network attempt ${attempt}/${retries} failed on ${endpoint}, retrying in ${delayMs}ms...`);
+        await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }
 
@@ -513,6 +516,15 @@ export const api = {
     schema_ok: boolean;
   }> {
     return request('/health');
+  },
+
+  warmupBackend(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const baseUrl = getApiBaseUrl();
+      const healthUrl = `${baseUrl.replace(/\/api\/v1$/, '')}/health`;
+      fetch(healthUrl, { method: 'GET' }).catch(() => {});
+    } catch {}
   },
 
   peekCache<T = any>(key: string): T | null {
