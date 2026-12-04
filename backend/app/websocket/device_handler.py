@@ -1928,18 +1928,18 @@ async def handle_device_websocket(
             "server_time": datetime.utcnow().isoformat()
         })
 
-        # 5. Fast Server Ping & Dead-Socket Watch Loop (4s ping < 7s watchdog, < Render 55s idle proxy timeout)
+        # 5. Server Ping & Dead-Socket Watch Loop (5s ping < 18s watchdog, < Render 55s idle proxy timeout)
         async def _server_ping_loop(ws: WebSocket, c_id: str):
             from app.services.device_watchdog import cart_device_last_seen
             try:
                 while True:
-                    await asyncio.sleep(4.0)
+                    await asyncio.sleep(5.0)
                     try:
                         if ws_manager.device_connections.get(c_id) is not ws:
                             break
                         last_seen = cart_device_last_seen.get(c_id)
-                        if last_seen and (datetime.utcnow() - last_seen).total_seconds() > 7.5:
-                            logger.warning(f"[{cart_number}] Stale device WebSocket (>7.5s without activity). Closing.")
+                        if last_seen and (datetime.utcnow() - last_seen).total_seconds() > 18.0:
+                            logger.warning(f"[{cart_number}] Stale device WebSocket (>18s without activity). Closing.")
                             try:
                                 await ws.close(code=4008, reason="Device heartbeat timeout")
                             except Exception:
@@ -1963,6 +1963,8 @@ async def handle_device_websocket(
         # 6. Receive loop: limits (max frame size 200 KB, rate throttling, busy frame drops)
         MAX_FRAME_CHARS = 200 * 1024 * 2  # base64 representation max
         last_frame_processed_time = 0.0
+        last_hb_db_sync_time = time.time()
+        last_hb_battery: Optional[int] = None
         active_frame_task: Optional[asyncio.Task] = None
 
         while True:
@@ -2037,21 +2039,31 @@ async def handle_device_websocket(
                     if event_type == "heartbeat":
                         current_stage = "heartbeat"
                         was_offline = False
-                        cart_status_now = "IDLE"
+                        cart_status_now = cart_status_init
                         hb_time = datetime.utcnow()
-                        with open_ws_db_session(websocket) as hb_db:
-                            db_cart = hb_db.query(Cart).filter(Cart.id == cart_id).first()
-                            if db_cart:
-                                was_offline = db_cart.camera_status != "ONLINE"
-                                db_cart.last_heartbeat = hb_time
-                                db_cart.camera_status = "ONLINE"
-                                cart_status_now = db_cart.status
-                                if "battery" in payload:
-                                    try:
-                                        db_cart.battery_level = int(payload["battery"])
-                                    except (ValueError, TypeError):
-                                        pass
-                                hb_db.commit()
+                        hb_mono = time.time()
+                        incoming_battery: Optional[int] = None
+                        if "battery" in payload:
+                            try:
+                                incoming_battery = int(payload["battery"])
+                            except (ValueError, TypeError):
+                                incoming_battery = None
+
+                        battery_changed = incoming_battery is not None and incoming_battery != last_hb_battery
+                        if battery_changed or (hb_mono - last_hb_db_sync_time) >= 12.0:
+                            with open_ws_db_session(websocket) as hb_db:
+                                db_cart = hb_db.query(Cart).filter(Cart.id == cart_id).first()
+                                if db_cart:
+                                    was_offline = db_cart.camera_status != "ONLINE"
+                                    db_cart.last_heartbeat = hb_time
+                                    db_cart.camera_status = "ONLINE"
+                                    cart_status_now = db_cart.status
+                                    cart_status_init = cart_status_now
+                                    if incoming_battery is not None:
+                                        db_cart.battery_level = incoming_battery
+                                        last_hb_battery = incoming_battery
+                                    hb_db.commit()
+                            last_hb_db_sync_time = hb_mono
 
                         if was_offline:
                             await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {

@@ -73,6 +73,9 @@ export class CartCameraManager {
   private motionCheckInterval: any = null;
   private frameSendInterval: any = null;
   private heartbeatInterval: any = null;
+  private heartbeatWorker: Worker | null = null;
+  private heartbeatWorkerUrl: string | null = null;
+  private visibilityListener: (() => void) | null = null;
   private reconnectTimer: any = null;
   private reconnectAttempts = 0;
   
@@ -80,12 +83,12 @@ export class CartCameraManager {
   private lastFpsCalcTime = Date.now();
   private currentFps = 0;
 
-  // Frame specs: 640x480 at up to ~5 FPS during motion, 350ms steady confirmation cadence
+  // Frame specs: 640x480 at up to ~5 FPS during motion, 1.5s steady confirmation cadence when idle
   private readonly targetWidth = 640;
   private readonly targetHeight = 480;
   private readonly jpegQuality = 0.70;
   private readonly frameIntervalMs = 200; // ~5 FPS during motion
-  private readonly keepAliveIntervalMs = 350; // Fast 0.35s steady preview/verification cadence
+  private readonly keepAliveIntervalMs = 1500; // Steady confirmation cadence without flooding WS backpressure
   private readonly motionThreshold = 26; // Ignore minor camera grain while catching hand/item motion
   private readonly motionPixelRatio = 0.03; // 3% of pixels changed to trigger motion
   private readonly motionCooldownMs = 200; // Settle rapidly once movement stops
@@ -174,7 +177,7 @@ export class CartCameraManager {
     // Stop timers
     if (this.motionCheckInterval) clearInterval(this.motionCheckInterval);
     if (this.frameSendInterval) clearInterval(this.frameSendInterval);
-    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+    this.stopHeartbeatLoop();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
 
     // Close WebSocket
@@ -287,11 +290,8 @@ export class CartCameraManager {
             this.config.onStatusChange('ONLINE');
             this.config.onLog(`Cart camera authenticated! Cart: ${data.cart_number} (ID: ${data.cart_id})`, 'success');
 
-            // Start 2.5-second heartbeats (well under 7s server watchdog)
-            if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
-            this.heartbeatInterval = setInterval(() => {
-              this.sendHeartbeat();
-            }, 2500);
+            // Start resilient 2.5s heartbeats (Web Worker timer avoids background tab freeze)
+            this.startHeartbeatLoop();
 
             // Send initial frame immediately on connect
             this.sendFramePayload(false);
@@ -324,7 +324,7 @@ export class CartCameraManager {
       };
 
       this.ws.onclose = (event) => {
-        if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+        this.stopHeartbeatLoop();
 
         // Terminal auth errors: 4001 (timeout), 4003 (URL token), 4004 (unknown token), 4005 (disabled/regen)
         if (event.code === 4001 || event.code === 4003 || event.code === 4004 || event.code === 4005 || event.code === 1008) {
@@ -372,6 +372,60 @@ export class CartCameraManager {
       };
     } catch (err: any) {
       this.config.onLog(`Failed to initialize WebSocket: ${err.message}`, 'error');
+    }
+  }
+
+  private startHeartbeatLoop(): void {
+    this.stopHeartbeatLoop();
+    this.sendHeartbeat();
+
+    // Prefer an unthrottled Web Worker ticker so switching browser tabs never triggers server OFFLINE
+    if (typeof Worker !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+      try {
+        const workerCode = 'setInterval(() => postMessage("tick"), 2500);';
+        const blob = new Blob([workerCode], { type: 'application/javascript' });
+        this.heartbeatWorkerUrl = URL.createObjectURL(blob);
+        this.heartbeatWorker = new Worker(this.heartbeatWorkerUrl);
+        this.heartbeatWorker.onmessage = () => this.sendHeartbeat();
+      } catch {
+        this.heartbeatWorker = null;
+      }
+    }
+
+    if (!this.heartbeatWorker) {
+      this.heartbeatInterval = setInterval(() => {
+        this.sendHeartbeat();
+      }, 2500);
+    }
+
+    if (typeof document !== 'undefined') {
+      this.visibilityListener = () => {
+        if (document.visibilityState === 'visible') {
+          this.sendHeartbeat();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+  }
+
+  private stopHeartbeatLoop(): void {
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+    if (this.heartbeatWorker) {
+      this.heartbeatWorker.terminate();
+      this.heartbeatWorker = null;
+    }
+    if (this.heartbeatWorkerUrl) {
+      try {
+        URL.revokeObjectURL(this.heartbeatWorkerUrl);
+      } catch {}
+      this.heartbeatWorkerUrl = null;
+    }
+    if (this.visibilityListener && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
     }
   }
 
@@ -440,6 +494,10 @@ export class CartCameraManager {
 
   private sendFramePayload(isKeepAlive: boolean = false): void {
     if (!this.ctx || !this.config.videoElement || this.ws?.readyState !== WebSocket.OPEN) return;
+    // Skip frame send if WebSocket send buffer is backed up so heartbeats/pongs stay responsive
+    if (this.ws.bufferedAmount > 256 * 1024) {
+      return;
+    }
 
     try {
       const now = Date.now();
