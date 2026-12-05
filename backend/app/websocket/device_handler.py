@@ -214,6 +214,8 @@ class CartVisionTracker:
         self.last_pending_item_id: Optional[str] = None
         self.has_pending_items: bool = False
         self.face_seen_start_time: float = 0.0
+        self.last_needs_ref_alert_time: float = 0.0
+        self.last_ref_load_attempt_time: float = 0.0
         self.ref_background: Optional[np.ndarray] = load_persisted_cart_reference(cart_id)
         self.last_stable_frame: Optional[np.ndarray] = None
         self.last_judged_frame: Optional[np.ndarray] = None
@@ -227,6 +229,25 @@ class CartVisionTracker:
             self.recent_traces = self.recent_traces[:20]
 
 cart_trackers: Dict[str, CartVisionTracker] = {}
+_last_admin_frame_push: Dict[str, float] = {}
+
+
+async def _push_admin_live_frame(cart_id: str, frame_data: Optional[str], is_reference: bool = False) -> None:
+    """Push live camera preview frames directly over /ws/admin so Live Feed updates without DB polling lag."""
+    if not frame_data or not ws_manager.admin_connections:
+        return
+    now_push = time.time()
+    if now_push - _last_admin_frame_push.get(cart_id, 0.0) < 0.2:
+        return
+    _last_admin_frame_push[cart_id] = now_push
+    await ws_manager.broadcast_to_admin("CART_CAMERA_FRAME", {
+        "cart_id": cart_id,
+        "has_frame": True,
+        "frame_data": frame_data,
+        "captured_at": datetime.utcnow().isoformat(),
+        "is_reference": is_reference,
+        "frames_per_minute": get_frames_per_minute(cart_id),
+    })
 
 def get_tracker(cart_id: str) -> CartVisionTracker:
     if cart_id not in cart_trackers:
@@ -1499,32 +1520,40 @@ async def process_camera_frame(
 
         if tracker.ref_background is None:
             ref_path = getattr(cart_obj, "reference_image_path", None) if cart_obj else None
-            tracker.ref_background = load_persisted_cart_reference(cart_id, ref_path)
+            if ref_path or (now - tracker.last_ref_load_attempt_time) >= 15.0:
+                tracker.last_ref_load_attempt_time = now
+                tracker.ref_background = load_persisted_cart_reference(cart_id, ref_path)
 
         # Never auto-create empty-cart reference from live frames: require explicit staff capture
         if tracker.ref_background is None:
-            await AlertService.create_alert(
-                db=db,
-                cart_id=cart_id,
-                session_id=active_session.id if active_session else None,
-                alert_type="NEEDS_REFERENCE",
-                message=f"Cart '{cart_number}' has no empty-cart reference. Staff must capture reference.",
-                severity="MEDIUM",
+            should_emit_ref_alert = (
+                (now - tracker.last_needs_ref_alert_time) >= 15.0
+                or (cart_obj is not None and cart_obj.status != "NEEDS_REFERENCE")
             )
-            if cart_obj and cart_obj.status != "NEEDS_REFERENCE":
-                cart_obj.status = "NEEDS_REFERENCE"
-                db.commit()
-            await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
-                "cart_id": cart_id,
-                "cart_number": cart_number,
-                "status": "NEEDS_REFERENCE",
-                "camera_status": cart_obj.camera_status if cart_obj else "ONLINE",
-            })
-            await ws_manager.broadcast_to_cart(cart_id, "CART_NEEDS_REFERENCE", {
-                "cart_id": cart_id,
-                "status": "NEEDS_REFERENCE",
-                "message": "This cart is being prepared",
-            })
+            if should_emit_ref_alert:
+                tracker.last_needs_ref_alert_time = now
+                await AlertService.create_alert(
+                    db=db,
+                    cart_id=cart_id,
+                    session_id=active_session.id if active_session else None,
+                    alert_type="NEEDS_REFERENCE",
+                    message=f"Cart '{cart_number}' has no empty-cart reference. Staff must capture reference.",
+                    severity="MEDIUM",
+                )
+                if cart_obj and cart_obj.status != "NEEDS_REFERENCE":
+                    cart_obj.status = "NEEDS_REFERENCE"
+                    db.commit()
+                await ws_manager.broadcast_to_admin("CART_STATUS_CHANGE", {
+                    "cart_id": cart_id,
+                    "cart_number": cart_number,
+                    "status": "NEEDS_REFERENCE",
+                    "camera_status": cart_obj.camera_status if cart_obj else "ONLINE",
+                })
+                await ws_manager.broadcast_to_cart(cart_id, "CART_NEEDS_REFERENCE", {
+                    "cart_id": cart_id,
+                    "status": "NEEDS_REFERENCE",
+                    "message": "This cart is being prepared",
+                })
             await websocket.send_json({
                 "type": "vision_status",
                 "status": "NEEDS_REFERENCE",
@@ -1998,6 +2027,7 @@ async def handle_device_websocket(
                         import base64
                         preview_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
                         record_device_frame(cart_id, preview_url)
+                        await _push_admin_live_frame(cart_id, preview_url)
                         await websocket.send_json({
                             "type": "frame_ack",
                             "status": "BUSY_SKIPPED",
@@ -2007,6 +2037,7 @@ async def handle_device_websocket(
                     import base64
                     preview_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
                     record_device_frame(cart_id, preview_url)
+                    await _push_admin_live_frame(cart_id, preview_url)
                     current_stage = "binary_frame_processing"
                     active_frame_task = asyncio.create_task(
                         process_camera_frame(
@@ -2119,6 +2150,7 @@ async def handle_device_websocket(
 
                         # Record frame in watchdog (updates rolling frames per minute & in-memory preview)
                         record_device_frame(cart_id, frame_data, is_reference=is_reference)
+                        await _push_admin_live_frame(cart_id, frame_data, is_reference=is_reference)
 
                         if is_reference and frame_data:
                             current_stage = "reference_frame_save"

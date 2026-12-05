@@ -117,7 +117,7 @@ export const CartFleetView: React.FC = () => {
     };
   }, []);
 
-  // Poll camera preview while Test Camera modal is open
+  // Poll camera preview + listen for real-time WebSocket frames while Test Camera modal is open
   useEffect(() => {
     const testingCartId = testingCameraCart?.id;
     if (!testingCartId) {
@@ -127,12 +127,32 @@ export const CartFleetView: React.FC = () => {
 
     let isMounted = true;
     setCameraPreviewLoading(true);
+    const unsubscribeFrames = api.subscribeAdminEvents((msg) => {
+      if (!isMounted) return;
+      if (msg.event === 'CART_CAMERA_FRAME' && msg.data?.cart_id === testingCartId && msg.data?.frame_data) {
+        setCameraPreviewData((prev: any) => ({
+          ...(prev || {}),
+          cart_id: testingCartId,
+          has_frame: true,
+          frame_data: msg.data.frame_data,
+          captured_at: msg.data.captured_at,
+          frames_per_minute: msg.data.frames_per_minute,
+          is_reference: msg.data.is_reference,
+        }));
+        setCameraPreviewLoading(false);
+      }
+    });
 
     const loadPreview = async () => {
       try {
         const data = await api.getCartCameraPreview(testingCartId);
         if (isMounted) {
-          setCameraPreviewData(data);
+          setCameraPreviewData((prev: any) => {
+            if (prev?.has_frame && prev.captured_at && data.captured_at && data.captured_at < prev.captured_at) {
+              return prev;
+            }
+            return data;
+          });
         }
       } catch (err: any) {
         if (isMounted) {
@@ -149,13 +169,14 @@ export const CartFleetView: React.FC = () => {
     const poll = async () => {
       await loadPreview();
       if (isMounted) {
-        timer = setTimeout(poll, 700);
+        timer = setTimeout(poll, 2500);
       }
     };
     poll();
 
     return () => {
       isMounted = false;
+      unsubscribeFrames();
       if (timer) clearTimeout(timer);
     };
   }, [testingCameraCart?.id]);

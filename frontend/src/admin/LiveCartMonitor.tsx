@@ -39,21 +39,41 @@ export const LiveCartMonitor: React.FC = () => {
     }
     let mounted = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribeFrames = api.subscribeAdminEvents((msg) => {
+      if (!mounted) return;
+      if (msg.event === 'CART_CAMERA_FRAME' && msg.data?.cart_id === selectedCartId && msg.data?.frame_data) {
+        setLivePreview({
+          has_frame: true,
+          frame_data: msg.data.frame_data,
+          captured_at: msg.data.captured_at,
+          frames_per_minute: msg.data.frames_per_minute,
+          is_reference: msg.data.is_reference,
+        });
+      }
+    });
     const loadFrame = async () => {
       try {
         const res = await api.getCartCameraPreview(selectedCartId);
-        if (mounted) setLivePreview(res);
+        if (mounted) {
+          setLivePreview((prev) => {
+            if (prev?.has_frame && prev.captured_at && res.captured_at && res.captured_at < prev.captured_at) {
+              return prev;
+            }
+            return res;
+          });
+        }
       } catch (e) {
         console.error('Failed to load live camera preview:', e);
       } finally {
         if (mounted) {
-          timer = setTimeout(loadFrame, 700);
+          timer = setTimeout(loadFrame, 2500);
         }
       }
     };
     loadFrame();
     return () => {
       mounted = false;
+      unsubscribeFrames();
       if (timer) clearTimeout(timer);
     };
   }, [selectedCart?.id, modalTab]);
